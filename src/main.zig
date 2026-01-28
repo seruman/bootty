@@ -1,0 +1,502 @@
+//! Bootty: Terminal Automation CLI for AI Agents
+//!
+//! A ghostty-powered terminal automation tool that enables AI agents
+//! to interact with TUI applications.
+//!
+//! Usage:
+//!   bootty spawn [command...]       - Create a new terminal session
+//!   bootty type <text>              - Send text to terminal
+//!   bootty key <key>...             - Send key presses (e.g., Enter, Ctrl+C)
+//!   bootty screenshot               - Capture terminal screen
+//!   bootty wait <pattern>           - Wait for text to appear
+//!   bootty scroll <up|down> [n]     - Scroll the terminal
+//!   bootty resize <cols> <rows>     - Resize terminal
+//!   bootty kill [session]           - Close a session
+//!   bootty list                     - List active sessions
+//!   bootty daemon                   - Run as daemon (internal)
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Client = @import("client.zig").Client;
+const Daemon = @import("daemon.zig").Daemon;
+const protocol = @import("protocol.zig");
+
+pub fn main() !void {
+    var gpa: std.heap.GeneralPurposeAllocator(.{}) = .{};
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    const args = try std.process.argsAlloc(allocator);
+    defer std.process.argsFree(allocator, args);
+
+    if (args.len < 2) {
+        try printUsage();
+        return;
+    }
+
+    const command = args[1];
+
+    if (std.mem.eql(u8, command, "daemon")) {
+        try runDaemon(allocator);
+    } else if (std.mem.eql(u8, command, "help") or std.mem.eql(u8, command, "--help") or std.mem.eql(u8, command, "-h")) {
+        try printUsage();
+    } else {
+        try runClient(allocator, command, args[2..]);
+    }
+}
+
+fn runDaemon(allocator: Allocator) !void {
+    var d = try Daemon.init(allocator);
+    defer d.deinit();
+
+    try d.start();
+    try d.run();
+}
+
+fn runClient(allocator: Allocator, command: []const u8, args: []const []const u8) !void {
+    var client = try Client.init(allocator);
+    defer client.deinit();
+
+    try client.connect();
+
+    var parsed = try dispatchCommand(allocator, &client, command, args);
+    defer parsed.deinit();
+    try printResponse(allocator, parsed.value);
+}
+
+fn dispatchCommand(
+    allocator: Allocator,
+    client: *Client,
+    command: []const u8,
+    args: []const []const u8,
+) !Client.ParsedResponse {
+    if (std.mem.eql(u8, command, "spawn")) {
+        return handleSpawn(allocator, client, args);
+    } else if (std.mem.eql(u8, command, "type")) {
+        return handleType(client, args);
+    } else if (std.mem.eql(u8, command, "key")) {
+        return handleKey(allocator, client, args);
+    } else if (std.mem.eql(u8, command, "screenshot")) {
+        return handleScreenshot(client, args);
+    } else if (std.mem.eql(u8, command, "wait")) {
+        return handleWait(client, args);
+    } else if (std.mem.eql(u8, command, "resize")) {
+        return handleResize(client, args);
+    } else if (std.mem.eql(u8, command, "kill")) {
+        return handleKill(client, args);
+    } else if (std.mem.eql(u8, command, "list")) {
+        return client.listSessions();
+    } else if (std.mem.eql(u8, command, "click")) {
+        return handleClick(client, args);
+    } else if (std.mem.eql(u8, command, "scroll")) {
+        return handleScroll(client, args);
+    } else if (std.mem.eql(u8, command, "shutdown")) {
+        return client.shutdown();
+    } else {
+        std.debug.print("Unknown command: {s}\n", .{command});
+        try printUsage();
+        return error.UnknownCommand;
+    }
+}
+
+fn handleSpawn(allocator: Allocator, client: *Client, args: []const []const u8) !Client.ParsedResponse {
+    var shell: ?[]const u8 = null;
+    var name: ?[]const u8 = null;
+    var cols: ?u16 = null;
+    var rows: ?u16 = null;
+    var cwd: ?[]const u8 = null;
+    var cmd_args: ?[]const []const u8 = null;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+
+        if (std.mem.eql(u8, arg, "--name") or std.mem.eql(u8, arg, "-n")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            name = args[i];
+        } else if (std.mem.eql(u8, arg, "--cols") or std.mem.eql(u8, arg, "-c")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            cols = try std.fmt.parseInt(u16, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--rows") or std.mem.eql(u8, arg, "-r")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            rows = try std.fmt.parseInt(u16, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--cwd") or std.mem.eql(u8, arg, "-d")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            cwd = args[i];
+        } else if (!std.mem.startsWith(u8, arg, "-")) {
+            // First non-flag is shell, rest are args
+            shell = arg;
+            if (i + 1 < args.len) {
+                cmd_args = try allocator.dupe([]const u8, args[i + 1 ..]);
+            }
+            break;
+        }
+    }
+
+    return client.spawn(shell, cmd_args, name, cols, rows, cwd);
+}
+
+fn handleType(client: *Client, args: []const []const u8) !Client.ParsedResponse {
+    var session: ?[]const u8 = null;
+    var text: ?[]const u8 = null;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+
+        if (std.mem.eql(u8, arg, "--session") or std.mem.eql(u8, arg, "-s")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            session = args[i];
+        } else if (!std.mem.startsWith(u8, arg, "-")) {
+            text = arg;
+        }
+    }
+
+    if (text == null) {
+        std.debug.print("Error: No text specified\n", .{});
+        return error.MissingArgument;
+    }
+
+    return client.sendText(session, text.?);
+}
+
+fn handleKey(allocator: Allocator, client: *Client, args: []const []const u8) !Client.ParsedResponse {
+    var session: ?[]const u8 = null;
+    var keys = std.array_list.Managed([]const u8).init(allocator);
+    defer keys.deinit();
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--session") or std.mem.eql(u8, arg, "-s")) {
+            i += 1;
+            if (i < args.len) session = args[i];
+        } else if (!std.mem.startsWith(u8, arg, "-")) {
+            try keys.append(arg);
+        }
+    }
+
+    if (keys.items.len == 0) {
+        std.debug.print("Error: No keys specified\n", .{});
+        return error.MissingArgument;
+    }
+
+    return client.sendKeys(session, keys.items);
+}
+
+fn handleScreenshot(client: *Client, args: []const []const u8) !Client.ParsedResponse {
+    var session: ?[]const u8 = null;
+    var format: protocol.ScreenshotFormat = .text;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+
+        if (std.mem.eql(u8, arg, "--session") or std.mem.eql(u8, arg, "-s")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            session = args[i];
+        } else if (std.mem.eql(u8, arg, "--format") or std.mem.eql(u8, arg, "-f")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            const fmt = args[i];
+            if (std.mem.eql(u8, fmt, "html")) {
+                format = .html;
+            } else if (std.mem.eql(u8, fmt, "json")) {
+                format = .json;
+            } else if (std.mem.eql(u8, fmt, "text")) {
+                format = .text;
+            } else {
+                std.debug.print("Unknown format: {s}\n", .{fmt});
+                return error.InvalidArgument;
+            }
+        }
+    }
+
+    return client.screenshot(session, format);
+}
+
+fn handleWait(client: *Client, args: []const []const u8) !Client.ParsedResponse {
+    var session: ?[]const u8 = null;
+    var pattern: ?[]const u8 = null;
+    var regex: bool = false;
+    var timeout_ms: ?u64 = null;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+
+        if (std.mem.eql(u8, arg, "--session") or std.mem.eql(u8, arg, "-s")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            session = args[i];
+        } else if (std.mem.eql(u8, arg, "--regex") or std.mem.eql(u8, arg, "-r")) {
+            regex = true;
+        } else if (std.mem.eql(u8, arg, "--timeout") or std.mem.eql(u8, arg, "-t")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            timeout_ms = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (!std.mem.startsWith(u8, arg, "-")) {
+            pattern = arg;
+        }
+    }
+
+    if (pattern == null) {
+        std.debug.print("Error: No pattern specified\n", .{});
+        return error.MissingArgument;
+    }
+
+    return client.wait(session, pattern.?, regex, timeout_ms);
+}
+
+fn handleResize(client: *Client, args: []const []const u8) !Client.ParsedResponse {
+    var session: ?[]const u8 = null;
+    var cols: ?u16 = null;
+    var rows: ?u16 = null;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+
+        if (std.mem.eql(u8, arg, "--session") or std.mem.eql(u8, arg, "-s")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            session = args[i];
+        } else if (!std.mem.startsWith(u8, arg, "-")) {
+            if (cols == null) {
+                cols = try std.fmt.parseInt(u16, arg, 10);
+            } else if (rows == null) {
+                rows = try std.fmt.parseInt(u16, arg, 10);
+            }
+        }
+    }
+
+    if (cols == null or rows == null) {
+        std.debug.print("Error: Must specify both cols and rows\n", .{});
+        return error.MissingArgument;
+    }
+
+    return client.resize(session, cols.?, rows.?);
+}
+
+fn handleKill(client: *Client, args: []const []const u8) !Client.ParsedResponse {
+    var session: ?[]const u8 = null;
+
+    for (args) |arg| {
+        if (!std.mem.startsWith(u8, arg, "-")) {
+            session = arg;
+            break;
+        }
+    }
+
+    return client.closeSession(session);
+}
+
+fn handleClick(client: *Client, args: []const []const u8) !Client.ParsedResponse {
+    var session: ?[]const u8 = null;
+    var row: ?u16 = null;
+    var col: ?u16 = null;
+    var shift = false;
+    var ctrl = false;
+    var alt = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+
+        if (std.mem.eql(u8, arg, "--session") or std.mem.eql(u8, arg, "-s")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            session = args[i];
+        } else if (std.mem.eql(u8, arg, "--shift")) {
+            shift = true;
+        } else if (std.mem.eql(u8, arg, "--ctrl")) {
+            ctrl = true;
+        } else if (std.mem.eql(u8, arg, "--alt")) {
+            alt = true;
+        } else if (!std.mem.startsWith(u8, arg, "-")) {
+            if (row == null) {
+                row = try std.fmt.parseInt(u16, arg, 10);
+            } else if (col == null) {
+                col = try std.fmt.parseInt(u16, arg, 10);
+            }
+        }
+    }
+
+    if (row == null or col == null) {
+        std.debug.print("Error: Must specify both row and col\n", .{});
+        return error.MissingArgument;
+    }
+
+    return client.request(.{
+        .send = .{
+            .session = session,
+            .mouse = .{
+                .button = .left,
+                .row = row.?,
+                .col = col.?,
+                .modifiers = if (shift or ctrl or alt)
+                    .{ .shift = shift, .ctrl = ctrl, .alt = alt }
+                else
+                    null,
+            },
+        },
+    });
+}
+
+fn handleScroll(client: *Client, args: []const []const u8) !Client.ParsedResponse {
+    var session: ?[]const u8 = null;
+    var direction: ?protocol.ScrollDirection = null;
+    var amount: u32 = 1;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+
+        if (std.mem.eql(u8, arg, "--session") or std.mem.eql(u8, arg, "-s")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            session = args[i];
+        } else if (std.mem.eql(u8, arg, "up")) {
+            direction = .up;
+        } else if (std.mem.eql(u8, arg, "down")) {
+            direction = .down;
+        } else if (!std.mem.startsWith(u8, arg, "-")) {
+            // Try to parse as amount
+            amount = std.fmt.parseInt(u32, arg, 10) catch {
+                std.debug.print("Invalid scroll amount: {s}\n", .{arg});
+                return error.InvalidArgument;
+            };
+        }
+    }
+
+    if (direction == null) {
+        std.debug.print("Error: Must specify scroll direction (up or down)\n", .{});
+        return error.MissingArgument;
+    }
+
+    return client.scroll(session, direction.?, amount);
+}
+
+fn printResponse(allocator: Allocator, response: protocol.Response) !void {
+    var buf: [4096]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&buf);
+    const stdout = &stdout_writer.interface;
+
+    if (!response.success) {
+        if (response.@"error") |err| {
+            try stdout.print("Error: {s}\n", .{err.message});
+        }
+        try stdout.flush();
+        return;
+    }
+
+    if (response.result) |result| {
+        switch (result) {
+            .session_created => |sc| {
+                try stdout.print("Session created: {s}\n", .{sc.session_id});
+            },
+            .screenshot => |ss| {
+                try stdout.print("{s}", .{ss.content});
+            },
+            .sessions => |sessions| {
+                if (sessions.len == 0) {
+                    try stdout.print("No active sessions\n", .{});
+                } else {
+                    try stdout.print("Active sessions:\n", .{});
+                    for (sessions) |s| {
+                        if (s.name) |name| {
+                            try stdout.print("  {s} ({s}): {s} [{d}x{d}]\n", .{
+                                name, s.id, s.command, s.cols, s.rows,
+                            });
+                        } else {
+                            try stdout.print("  {s}: {s} [{d}x{d}]\n", .{
+                                s.id, s.command, s.cols, s.rows,
+                            });
+                        }
+                    }
+                }
+            },
+            .wait => |w| {
+                if (w.found) {
+                    try stdout.print("Pattern found in {d}ms\n", .{w.elapsed_ms});
+                } else {
+                    try stdout.print("Pattern not found\n", .{});
+                }
+            },
+            .ok => |msg| {
+                try stdout.print("{s}\n", .{msg});
+            },
+        }
+    }
+
+    try stdout.flush();
+    _ = allocator;
+}
+
+fn printUsage() !void {
+    var buf: [4096]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&buf);
+    const stdout = &stdout_writer.interface;
+    try stdout.writeAll(
+        \\Bootty: Terminal Automation CLI for AI Agents
+        \\
+        \\Usage: bootty <command> [options]
+        \\
+        \\Commands:
+        \\  spawn [shell] [args...]  Create a new terminal session
+        \\    --name, -n <name>      Session name (default: auto-generated)
+        \\    --cols, -c <cols>      Terminal width (default: 80)
+        \\    --rows, -r <rows>      Terminal height (default: 24)
+        \\    --cwd, -d <path>       Working directory
+        \\
+        \\  type <text>              Send text to terminal
+        \\    --session, -s <id>     Target session (default: first session)
+        \\
+        \\  key <key>...             Send key presses (e.g., Enter, Ctrl+C, Up)
+        \\    --session, -s <id>     Target session
+        \\
+        \\  screenshot               Capture terminal screen
+        \\    --session, -s <id>     Target session
+        \\    --format, -f <fmt>     Output format: text, html, json (default: text)
+        \\
+        \\  wait <pattern>           Wait for text to appear
+        \\    --session, -s <id>     Target session
+        \\    --regex, -r            Use regex matching
+        \\    --timeout, -t <ms>     Timeout in milliseconds (default: 30000)
+        \\
+        \\  resize <cols> <rows>     Resize terminal
+        \\    --session, -s <id>     Target session
+        \\
+        \\  click <row> <col>        Click at position
+        \\    --session, -s <id>     Target session
+        \\    --shift                With Shift modifier
+        \\    --ctrl                 With Ctrl modifier
+        \\    --alt                  With Alt modifier
+        \\
+        \\  scroll <up|down> [amount]  Scroll the terminal
+        \\    --session, -s <id>     Target session
+        \\
+        \\  kill [session]           Close a session
+        \\  list                     List active sessions
+        \\  shutdown                 Stop the daemon
+        \\
+        \\Examples:
+        \\  bootty spawn bash
+        \\  bootty spawn --name editor vim file.txt
+        \\  bootty type "ls -la"
+        \\  bootty key Enter
+        \\  bootty key Ctrl+C
+        \\  bootty screenshot --format html > output.html
+        \\  bootty wait "Ready" --timeout 5000
+        \\  bootty scroll up 5
+        \\  bootty kill editor
+        \\
+    );
+    try stdout.flush();
+}

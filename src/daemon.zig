@@ -1,0 +1,602 @@
+//! Daemon server - listens on Unix socket, manages sessions.
+//! Auto-starts on first client command, shuts down after idle timeout.
+
+const std = @import("std");
+const posix = std.posix;
+const Allocator = std.mem.Allocator;
+const SessionManager = @import("session.zig").SessionManager;
+const protocol = @import("protocol.zig");
+const screen_export = @import("export.zig");
+const input = @import("input.zig");
+const mvzr = @import("mvzr");
+
+pub const Daemon = struct {
+    allocator: Allocator,
+    sessions: SessionManager,
+    socket_path: []const u8,
+    pid_path: []const u8,
+    server_fd: ?posix.socket_t = null,
+    running: bool = false,
+    last_activity: i64 = 0,
+
+    const IDLE_TIMEOUT_SECS = 300; // 5 minutes
+    const MAX_REQUEST_SIZE = 1024 * 1024; // 1 MB
+
+    pub fn init(allocator: Allocator) !Daemon {
+        const socket_path = try getSocketPath(allocator);
+        const pid_path = try getPidPath(allocator);
+
+        return .{
+            .allocator = allocator,
+            .sessions = SessionManager.init(allocator),
+            .socket_path = socket_path,
+            .pid_path = pid_path,
+            .last_activity = std.time.timestamp(),
+        };
+    }
+
+    pub fn deinit(self: *Daemon) void {
+        self.stop();
+        self.sessions.deinit();
+        self.allocator.free(self.socket_path);
+        self.allocator.free(self.pid_path);
+    }
+
+    /// Start the daemon server
+    pub fn start(self: *Daemon) !void {
+        // Remove stale socket if exists
+        std.fs.cwd().deleteFile(self.socket_path) catch {};
+
+        // Create socket
+        const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
+        errdefer posix.close(fd);
+
+        // Bind to socket path
+        var addr: posix.sockaddr.un = .{ .path = undefined };
+        const path_len = @min(self.socket_path.len, addr.path.len - 1);
+        @memcpy(addr.path[0..path_len], self.socket_path[0..path_len]);
+        addr.path[path_len] = 0;
+
+        try posix.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
+        try posix.listen(fd, 10);
+
+        self.server_fd = fd;
+        self.running = true;
+
+        // Write PID file
+        try self.writePidFile();
+
+        std.log.info("Daemon listening on {s}", .{self.socket_path});
+    }
+
+    /// Main server loop
+    pub fn run(self: *Daemon) !void {
+        const fd = self.server_fd orelse return error.NotStarted;
+
+        // Set non-blocking for timeout handling
+        const flags = try posix.fcntl(fd, posix.F.GETFL, 0);
+        const nonblock: u32 = @bitCast(posix.O{ .NONBLOCK = true });
+        _ = try posix.fcntl(fd, posix.F.SETFL, flags | @as(usize, nonblock));
+
+        while (self.running) {
+            // Check idle timeout
+            if (self.sessions.sessions.count() == 0) {
+                const now = std.time.timestamp();
+                if (now - self.last_activity > IDLE_TIMEOUT_SECS) {
+                    std.log.info("Idle timeout, shutting down", .{});
+                    break;
+                }
+            }
+
+            // Clean up dead sessions (log when sessions are cleaned)
+            const count_before = self.sessions.sessions.count();
+            self.sessions.cleanupDead();
+            const count_after = self.sessions.sessions.count();
+            if (count_before != count_after) {
+                std.log.info("Cleaned up {} dead sessions", .{count_before - count_after});
+            }
+
+            // Accept connection (non-blocking)
+            var client_addr: posix.sockaddr.un = undefined;
+            var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.un);
+
+            const client_fd = posix.accept(fd, @ptrCast(&client_addr), &addr_len, 0) catch |err| {
+                if (err == error.WouldBlock) {
+                    // No pending connections, sleep briefly
+                    std.Thread.sleep(10 * std.time.ns_per_ms);
+                    continue;
+                }
+                return err;
+            };
+
+            self.last_activity = std.time.timestamp();
+
+            // Make client socket blocking for simpler handling
+            const client_flags = posix.fcntl(client_fd, posix.F.GETFL, 0) catch {
+                posix.close(client_fd);
+                continue;
+            };
+            var client_fl_o: posix.O = @bitCast(@as(u32, @intCast(client_flags)));
+            client_fl_o.NONBLOCK = false;
+            _ = posix.fcntl(client_fd, posix.F.SETFL, @as(u32, @bitCast(client_fl_o))) catch {
+                posix.close(client_fd);
+                continue;
+            };
+
+            // Handle client in same thread (simple blocking approach)
+            self.handleClient(client_fd) catch |err| {
+                std.log.err("Client error: {}", .{err});
+            };
+
+            posix.close(client_fd);
+        }
+    }
+
+    /// Handle a single client connection
+    fn handleClient(self: *Daemon, fd: posix.socket_t) !void {
+        var buf: [MAX_REQUEST_SIZE]u8 = undefined;
+        var total: usize = 0;
+
+        // Read until newline
+        while (total < buf.len) {
+            const n = try posix.read(fd, buf[total..]);
+            if (n == 0) break;
+            total += n;
+
+            // Check for newline
+            if (std.mem.indexOfScalar(u8, buf[0..total], '\n')) |_| {
+                break;
+            }
+        }
+
+        if (total == 0) return;
+
+        // Find the newline
+        const line_end = std.mem.indexOfScalar(u8, buf[0..total], '\n') orelse total;
+        const line = buf[0..line_end];
+
+        // Parse and handle request
+        var response = self.handleRequest(line);
+        defer self.freeResponse(&response);
+
+        // Serialize response
+        const response_json = protocol.serialize(self.allocator, response) catch |err| {
+            std.log.err("Failed to serialize response: {}", .{err});
+            return;
+        };
+        defer self.allocator.free(response_json);
+
+        // Send response
+        _ = try posix.write(fd, response_json);
+        _ = try posix.write(fd, "\n");
+    }
+
+    /// Free dynamically allocated response data
+    fn freeResponse(self: *Daemon, response: *protocol.Response) void {
+        if (response.result) |result| {
+            switch (result) {
+                .session_created => |sc| self.allocator.free(sc.session_id),
+                .sessions => |sessions| {
+                    for (sessions) |s| {
+                        self.allocator.free(s.id);
+                        if (s.name) |n| self.allocator.free(n);
+                        self.allocator.free(s.command);
+                    }
+                    self.allocator.free(sessions);
+                },
+                .wait => |w| {
+                    if (w.matched_text) |mt| self.allocator.free(mt);
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// Handle a parsed request
+    fn handleRequest(self: *Daemon, json: []const u8) protocol.Response {
+        const parsed = std.json.parseFromSlice(protocol.Request, self.allocator, json, .{
+            .ignore_unknown_fields = true,
+        }) catch {
+            return .{
+                .id = "unknown",
+                .success = false,
+                .@"error" = .{ .code = .invalid_input, .message = "Invalid JSON request" },
+            };
+        };
+        defer parsed.deinit();
+
+        const request = parsed.value;
+
+        return switch (request.command) {
+            .spawn => |params| self.handleSpawn(request.id, params),
+            .send => |params| self.handleSend(request.id, params),
+            .screenshot => |params| self.handleScreenshot(request.id, params),
+            .resize => |params| self.handleResize(request.id, params),
+            .wait => |params| self.handleWait(request.id, params),
+            .scroll => |params| self.handleScroll(request.id, params),
+            .close => |params| self.handleClose(request.id, params),
+            .list => self.handleList(request.id),
+            .shutdown => self.handleShutdown(request.id),
+        };
+    }
+
+    fn handleSpawn(self: *Daemon, id: []const u8, params: protocol.SpawnParams) protocol.Response {
+        // Use zsh by default (more reliable on macOS), fall back to $SHELL or /bin/sh
+        const shell = params.shell orelse std.posix.getenv("SHELL") orelse "/bin/sh";
+        var command_list = std.array_list.Managed([]const u8).init(self.allocator);
+        defer command_list.deinit();
+
+        command_list.append(shell) catch {
+            return errorResponse(id, .spawn_failed, "Memory allocation failed");
+        };
+
+        if (params.args) |args| {
+            for (args) |arg| {
+                command_list.append(arg) catch {
+                    return errorResponse(id, .spawn_failed, "Memory allocation failed");
+                };
+            }
+        } else {
+            // Add interactive flag for shells that need it
+            command_list.append("-i") catch {
+                return errorResponse(id, .spawn_failed, "Memory allocation failed");
+            };
+        }
+
+        const cols = params.cols orelse 80;
+        const rows = params.rows orelse 24;
+
+        const session_id = self.sessions.create(
+            command_list.items,
+            params.name,
+            cols,
+            rows,
+            params.cwd,
+        ) catch |err| {
+            const msg = switch (err) {
+                error.TooManySessions => "Too many sessions",
+                error.DuplicateName => "Session name already exists",
+                else => "Failed to spawn session",
+            };
+            return errorResponse(id, .spawn_failed, msg);
+        };
+
+        const id_str = session_id.toString();
+        const id_copy = self.allocator.dupe(u8, &id_str) catch {
+            return errorResponse(id, .internal, "Memory allocation failed");
+        };
+
+        return .{
+            .id = id,
+            .success = true,
+            .result = .{
+                .session_created = .{
+                    .session_id = id_copy,
+                    .message = "Session created",
+                },
+            },
+        };
+    }
+
+    fn handleSend(self: *Daemon, id: []const u8, params: protocol.SendParams) protocol.Response {
+        var guard = self.sessions.resolve(params.session) catch {
+            return errorResponse(id, .session_not_found, "Session not found");
+        };
+        defer guard.deinit();
+
+        if (params.text) |text| {
+            const encoded = input.encodeText(self.allocator, text) catch {
+                return errorResponse(id, .internal, "Failed to encode text");
+            };
+            defer encoded.deinit(self.allocator);
+
+            _ = guard.session.pty.write(encoded.text) catch {
+                return errorResponse(id, .internal, "Failed to write to PTY");
+            };
+        }
+
+        if (params.keys) |keys| {
+            const app_cursor = guard.session.terminal.applicationCursorMode();
+            var buf: [32]u8 = undefined;
+
+            for (keys) |key| {
+                const encoded = if (std.mem.indexOfScalar(u8, key, '+') != null)
+                    input.encodeKeyCombo(key, app_cursor, &buf)
+                else
+                    input.encodeKey(key, app_cursor);
+
+                if (encoded) |seq| {
+                    _ = guard.session.pty.write(seq) catch {
+                        return errorResponse(id, .internal, "Failed to write to PTY");
+                    };
+                }
+            }
+        }
+
+        if (params.mouse) |mouse| {
+            var buf: [32]u8 = undefined;
+            const button: input.MouseButton = switch (mouse.button) {
+                .left => .left,
+                .right => .right,
+                .middle => .middle,
+                .scroll_up => .scroll_up,
+                .scroll_down => .scroll_down,
+            };
+
+            const mods: input.Modifiers = if (mouse.modifiers) |m|
+                .{ .shift = m.shift, .ctrl = m.ctrl, .alt = m.alt }
+            else
+                .{};
+
+            if (input.encodeMouse(button, mouse.row, mouse.col, true, mods, .sgr, &buf)) |seq| {
+                _ = guard.session.pty.write(seq) catch {
+                    return errorResponse(id, .internal, "Failed to write to PTY");
+                };
+            }
+        }
+
+        return .{
+            .id = id,
+            .success = true,
+            .result = .{ .ok = "Input sent" },
+        };
+    }
+
+    fn handleScreenshot(self: *Daemon, id: []const u8, params: protocol.ScreenshotParams) protocol.Response {
+        // Drain PTY output first (drainPty handles its own guard)
+        self.sessions.drainPty(params.session) catch {
+            return errorResponse(id, .session_not_found, "Session not found");
+        };
+
+        var guard = self.sessions.resolve(params.session) catch {
+            return errorResponse(id, .session_not_found, "Session not found");
+        };
+        defer guard.deinit();
+
+        const screenshot = screen_export.exportScreen(
+            self.allocator,
+            &guard.session.terminal,
+            params.format,
+        ) catch {
+            return errorResponse(id, .internal, "Failed to capture screenshot");
+        };
+
+        return .{
+            .id = id,
+            .success = true,
+            .result = .{ .screenshot = screenshot },
+        };
+    }
+
+    fn handleResize(self: *Daemon, id: []const u8, params: protocol.ResizeParams) protocol.Response {
+        var guard = self.sessions.resolve(params.session) catch {
+            return errorResponse(id, .session_not_found, "Session not found");
+        };
+        defer guard.deinit();
+
+        guard.session.terminal.resize(params.cols, params.rows) catch {
+            return errorResponse(id, .internal, "Failed to resize terminal");
+        };
+
+        guard.session.pty.resize(params.rows, params.cols) catch {
+            return errorResponse(id, .internal, "Failed to resize PTY");
+        };
+
+        return .{
+            .id = id,
+            .success = true,
+            .result = .{ .ok = "Resized" },
+        };
+    }
+
+    fn handleWait(self: *Daemon, id: []const u8, params: protocol.WaitParams) protocol.Response {
+        const timeout_ms = params.timeout_ms orelse 30000;
+        const start_time = std.time.milliTimestamp();
+        const deadline = start_time + @as(i64, @intCast(timeout_ms));
+
+        while (std.time.milliTimestamp() < deadline) {
+            // Drain PTY (drainPty handles its own guard)
+            self.sessions.drainPty(params.session) catch {
+                return errorResponse(id, .session_not_found, "Session not found");
+            };
+
+            // Scoped block to release guard before sleeping
+            {
+                var guard = self.sessions.resolve(params.session) catch {
+                    return errorResponse(id, .session_not_found, "Session not found");
+                };
+                defer guard.deinit();
+
+                const text = guard.session.terminal.plainText() catch {
+                    return errorResponse(id, .internal, "Failed to get terminal text");
+                };
+                defer self.allocator.free(text);
+
+                // Check for pattern match - only allocate matched_text for regex
+                // (substring matches are redundant since caller knows the pattern)
+                const match_result: struct { found: bool, text: ?[]const u8 } = if (params.regex) blk: {
+                    const regex = mvzr.Regex.compile(params.pattern) orelse {
+                        return errorResponse(id, .invalid_input, "Invalid regex pattern");
+                    };
+                    if (regex.match(text)) |m| {
+                        const duped = self.allocator.dupe(u8, m.slice) catch {
+                            return errorResponse(id, .internal, "Failed to allocate matched text");
+                        };
+                        break :blk .{ .found = true, .text = duped };
+                    }
+                    break :blk .{ .found = false, .text = null };
+                } else blk: {
+                    // Substring match: no allocation needed, caller knows the pattern
+                    const found = std.mem.indexOf(u8, text, params.pattern) != null;
+                    break :blk .{ .found = found, .text = null };
+                };
+
+                if (match_result.found) {
+                    const elapsed = @as(u64, @intCast(std.time.milliTimestamp() - start_time));
+                    return .{
+                        .id = id,
+                        .success = true,
+                        .result = .{
+                            .wait = .{
+                                .found = true,
+                                .matched_text = match_result.text,
+                                .elapsed_ms = elapsed,
+                            },
+                        },
+                    };
+                }
+            } // Guard released here, before sleep
+
+            std.Thread.sleep(100 * std.time.ns_per_ms);
+        }
+
+        return errorResponse(id, .timeout, "Pattern not found within timeout");
+    }
+
+    fn handleScroll(self: *Daemon, id: []const u8, params: protocol.ScrollParams) protocol.Response {
+        // Limit scroll amount to prevent excessive requests
+        const max_amount: u32 = 1000;
+        if (params.amount > max_amount) {
+            return errorResponse(id, .invalid_input, "Scroll amount exceeds maximum (1000)");
+        }
+
+        var guard = self.sessions.resolve(params.session) catch {
+            return errorResponse(id, .session_not_found, "Session not found");
+        };
+        defer guard.deinit();
+
+        // Get terminal size and scroll at center
+        const cols = guard.session.terminal.cols;
+        const rows = guard.session.terminal.rows;
+        const center_col: u16 = cols / 2;
+        const center_row: u16 = rows / 2;
+
+        const button: input.MouseButton = switch (params.direction) {
+            .up => .scroll_up,
+            .down => .scroll_down,
+        };
+
+        // Send scroll events
+        var buf: [32]u8 = undefined;
+        var i: u32 = 0;
+        while (i < params.amount) : (i += 1) {
+            if (input.encodeMouse(button, center_row, center_col, true, .{}, .sgr, &buf)) |seq| {
+                _ = guard.session.pty.write(seq) catch {
+                    return errorResponse(id, .internal, "Failed to write to PTY");
+                };
+            }
+        }
+
+        return .{
+            .id = id,
+            .success = true,
+            .result = .{ .ok = "Scrolled" },
+        };
+    }
+
+    fn handleClose(self: *Daemon, id: []const u8, params: protocol.CloseParams) protocol.Response {
+        self.sessions.close(params.session) catch {
+            return errorResponse(id, .session_not_found, "Session not found");
+        };
+
+        return .{
+            .id = id,
+            .success = true,
+            .result = .{ .ok = "Session closed" },
+        };
+    }
+
+    fn handleList(self: *Daemon, id: []const u8) protocol.Response {
+        const infos = self.sessions.list(self.allocator) catch {
+            return errorResponse(id, .internal, "Failed to list sessions");
+        };
+
+        return .{
+            .id = id,
+            .success = true,
+            .result = .{ .sessions = infos },
+        };
+    }
+
+    fn handleShutdown(self: *Daemon, id: []const u8) protocol.Response {
+        self.running = false;
+        return .{
+            .id = id,
+            .success = true,
+            .result = .{ .ok = "Shutting down" },
+        };
+    }
+
+    /// Stop the daemon
+    pub fn stop(self: *Daemon) void {
+        self.running = false;
+
+        if (self.server_fd) |fd| {
+            posix.close(fd);
+            self.server_fd = null;
+        }
+
+        // Clean up files
+        std.fs.cwd().deleteFile(self.socket_path) catch {};
+        std.fs.cwd().deleteFile(self.pid_path) catch {};
+    }
+
+    fn writePidFile(self: *Daemon) !void {
+        var buf: [16]u8 = undefined;
+        const pid_str = try std.fmt.bufPrint(&buf, "{d}", .{std.c.getpid()});
+
+        const file = try std.fs.cwd().createFile(self.pid_path, .{});
+        defer file.close();
+        try file.writeAll(pid_str);
+    }
+};
+
+fn errorResponse(id: []const u8, code: protocol.ErrorCode, message: []const u8) protocol.Response {
+    return .{
+        .id = id,
+        .success = false,
+        .@"error" = .{ .code = code, .message = message },
+    };
+}
+
+/// Get the socket path for the daemon
+pub fn getSocketPath(allocator: Allocator) ![]const u8 {
+    // Check environment variable first
+    if (std.posix.getenv("BOOTTY_SOCKET")) |path| {
+        return try allocator.dupe(u8, path);
+    }
+
+    // Use XDG_RUNTIME_DIR if available
+    if (std.posix.getenv("XDG_RUNTIME_DIR")) |runtime_dir| {
+        return try std.fmt.allocPrint(allocator, "{s}/bootty.sock", .{runtime_dir});
+    }
+
+    // Fall back to /tmp
+    return allocator.dupe(u8, "/tmp/bootty.sock");
+}
+
+/// Get the PID file path
+pub fn getPidPath(allocator: Allocator) ![]const u8 {
+    if (std.posix.getenv("XDG_RUNTIME_DIR")) |runtime_dir| {
+        return try std.fmt.allocPrint(allocator, "{s}/bootty.pid", .{runtime_dir});
+    }
+    return allocator.dupe(u8, "/tmp/bootty.pid");
+}
+
+/// Check if daemon is running
+pub fn isDaemonRunning(allocator: Allocator) bool {
+    const pid_path = getPidPath(allocator) catch return false;
+    defer allocator.free(pid_path);
+
+    const file = std.fs.cwd().openFile(pid_path, .{}) catch return false;
+    defer file.close();
+
+    var buf: [16]u8 = undefined;
+    const len = file.readAll(&buf) catch return false;
+
+    const pid = std.fmt.parseInt(posix.pid_t, buf[0..len], 10) catch return false;
+
+    // Check if process exists
+    const result = posix.kill(pid, 0);
+    return result != error.ProcessNotFound;
+}

@@ -1,0 +1,21 @@
+.{
+    .name = .bootty,
+    .version = "0.1.0",
+    .fingerprint = 0xbdabbddde843b490,
+    .minimum_zig_version = "0.15.2",
+    .dependencies = .{
+        .ghostty = .{
+            .url = "https://github.com/ghostty-org/ghostty/archive/73be3abf0025842c675787815ec1b82e0ce6ee85.tar.gz",
+            .hash = "ghostty-1.3.0-dev-5UdBC-jLPQQbJXs1cDpwzAkC9EiP6JSsu8kWry3d4S7k",
+        },
+        .mvzr = .{
+            .url = "git+https://github.com/mnemnion/mvzr#v0.3.7",
+            .hash = "mvzr-0.3.7-ZSOky5FtAQB2VrFQPNbXHQCFJxWTMAYEK7ljYEaMR6jt",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

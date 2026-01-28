@@ -1,0 +1,454 @@
+//! Session management - maps session IDs to Terminal + PTY pairs.
+//! Thread-safe session storage with lifecycle management.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Terminal = @import("terminal.zig").Terminal;
+const Pty = @import("pty.zig").Pty;
+const protocol = @import("protocol.zig");
+const vt_handler = @import("vt_handler.zig");
+
+pub const Session = struct {
+    id: SessionId,
+    name: ?[]const u8,
+    command: []const u8,
+    created_at: i64,
+    terminal: Terminal,
+    pty: Pty,
+    allocator: Allocator,
+
+    // Background reader thread state
+    read_thread: ?std.Thread = null,
+    running: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
+    terminal_mutex: std.Thread.Mutex = .{},
+
+    pub fn deinit(self: *Session) void {
+        // Stop the read thread
+        self.running.store(false, .seq_cst);
+        if (self.read_thread) |thread| {
+            thread.join();
+        }
+
+        self.terminal.deinit();
+        self.pty.close();
+        if (self.name) |n| self.allocator.free(n);
+        self.allocator.free(self.command);
+    }
+
+    /// Start the background PTY reader thread
+    pub fn startReader(self: *Session) !void {
+        self.read_thread = try std.Thread.spawn(.{}, readThread, .{self});
+    }
+
+    /// Background thread that reads from PTY and processes VT sequences.
+    /// Responds to terminal queries (DA1, DSR, etc.) immediately.
+    fn readThread(self: *Session) void {
+        var buffer: [4096]u8 = undefined;
+
+        // Set up write callback to respond to queries
+        const WriteCtx = struct {
+            pty: *Pty,
+
+            fn writeToPty(ctx: ?*anyopaque, data: []const u8) anyerror!void {
+                const ctx_self: *@This() = @ptrCast(@alignCast(ctx));
+                _ = ctx_self.pty.write(data) catch {};
+            }
+        };
+        var write_ctx = WriteCtx{ .pty = &self.pty };
+
+        var poll_fds = [_]std.posix.pollfd{
+            .{ .fd = self.pty.master_fd, .events = std.posix.POLL.IN, .revents = 0 },
+        };
+
+        while (self.running.load(.seq_cst)) {
+            // Poll for data (100ms timeout)
+            const poll_result = std.posix.poll(&poll_fds, 100) catch break;
+
+            if (poll_result == 0) {
+                // Timeout, continue polling
+                continue;
+            }
+
+            // Check for POLLHUP (process closed)
+            if (poll_fds[0].revents & std.posix.POLL.HUP != 0) {
+                self.running.store(false, .seq_cst);
+                break;
+            }
+
+            // Check for POLLIN (data available)
+            if (poll_fds[0].revents & std.posix.POLL.IN == 0) {
+                continue;
+            }
+
+            // Drain PTY buffer
+            while (true) {
+                const n = self.pty.read(&buffer) catch |err| {
+                    if (err == error.WouldBlock) break;
+                    self.running.store(false, .seq_cst);
+                    break;
+                };
+                if (n == 0) {
+                    self.running.store(false, .seq_cst);
+                    break;
+                }
+
+                // Create fresh handler+stream per chunk (like terminal.feed())
+                // Use explicit block scope so defers run after each chunk
+                {
+                    self.terminal_mutex.lock();
+                    defer self.terminal_mutex.unlock();
+
+                    var handler = vt_handler.Handler.init(&self.terminal.inner);
+                    handler.setWriteCallback(&write_ctx, WriteCtx.writeToPty);
+
+                    var stream = vt_handler.Stream.initAlloc(self.allocator, handler);
+                    defer stream.deinit();
+
+                    stream.nextSlice(buffer[0..n]) catch |err| {
+                        std.log.err("VT parse error: {}", .{err});
+                    };
+                }
+            }
+        }
+    }
+};
+
+pub const SessionId = struct {
+    bytes: [16]u8,
+
+    pub fn generate() SessionId {
+        var bytes: [16]u8 = undefined;
+        std.crypto.random.bytes(&bytes);
+        return .{ .bytes = bytes };
+    }
+
+    pub fn toString(self: *const SessionId) [36]u8 {
+        var buf: [36]u8 = undefined;
+        const hex = "0123456789abcdef";
+
+        var out_idx: usize = 0;
+        for (self.bytes, 0..) |byte, i| {
+            if (i == 4 or i == 6 or i == 8 or i == 10) {
+                buf[out_idx] = '-';
+                out_idx += 1;
+            }
+            buf[out_idx] = hex[byte >> 4];
+            buf[out_idx + 1] = hex[byte & 0x0f];
+            out_idx += 2;
+        }
+
+        return buf;
+    }
+
+    pub fn fromString(s: []const u8) ?SessionId {
+        if (s.len != 36) return null;
+
+        var bytes: [16]u8 = undefined;
+        var byte_idx: usize = 0;
+        var i: usize = 0;
+
+        while (i < s.len and byte_idx < 16) {
+            if (s[i] == '-') {
+                i += 1;
+                continue;
+            }
+
+            if (i + 1 >= s.len) return null;
+
+            const high = hexDigit(s[i]) orelse return null;
+            const low = hexDigit(s[i + 1]) orelse return null;
+            bytes[byte_idx] = (@as(u8, high) << 4) | @as(u8, low);
+            byte_idx += 1;
+            i += 2;
+        }
+
+        if (byte_idx != 16) return null;
+        return .{ .bytes = bytes };
+    }
+
+    fn hexDigit(c: u8) ?u4 {
+        return switch (c) {
+            '0'...'9' => @intCast(c - '0'),
+            'a'...'f' => @intCast(c - 'a' + 10),
+            'A'...'F' => @intCast(c - 'A' + 10),
+            else => null,
+        };
+    }
+
+    pub fn eql(self: SessionId, other: SessionId) bool {
+        return std.mem.eql(u8, &self.bytes, &other.bytes);
+    }
+};
+
+/// Guard that holds the session manager lock while providing access to a session.
+/// Caller must call deinit() or use `defer guard.deinit()` to release the lock.
+pub const SessionGuard = struct {
+    session: *Session,
+    manager: *SessionManager,
+
+    pub fn deinit(self: *SessionGuard) void {
+        self.manager.mutex.unlock();
+    }
+};
+
+pub const SessionManager = struct {
+    sessions: std.AutoHashMap(SessionId, *Session),
+    names: std.StringHashMap(SessionId),
+    allocator: Allocator,
+    mutex: std.Thread.Mutex = .{},
+
+    const MAX_SESSIONS = 100;
+
+    pub fn init(allocator: Allocator) SessionManager {
+        return .{
+            .sessions = std.AutoHashMap(SessionId, *Session).init(allocator),
+            .names = std.StringHashMap(SessionId).init(allocator),
+            .allocator = allocator,
+        };
+    }
+
+    pub fn deinit(self: *SessionManager) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var it = self.sessions.valueIterator();
+        while (it.next()) |session_ptr| {
+            session_ptr.*.deinit();
+            self.allocator.destroy(session_ptr.*);
+        }
+
+        self.sessions.deinit();
+        self.names.deinit();
+    }
+
+    /// Create a new session
+    pub fn create(
+        self: *SessionManager,
+        command: []const []const u8,
+        name: ?[]const u8,
+        cols: u16,
+        rows: u16,
+        cwd: ?[]const u8,
+    ) !SessionId {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        // Check limits
+        if (self.sessions.count() >= MAX_SESSIONS) {
+            return error.TooManySessions;
+        }
+
+        // Check for duplicate name
+        if (name) |n| {
+            if (self.names.contains(n)) {
+                return error.DuplicateName;
+            }
+        }
+
+        // Create PTY
+        var pty = try Pty.open(rows, cols);
+        errdefer pty.close();
+
+        // Spawn process
+        try pty.spawn(self.allocator, command, cwd);
+
+        // Set non-blocking for async reads
+        try pty.setNonBlocking(true);
+
+        // Create terminal
+        var terminal = try Terminal.init(self.allocator, .{ .cols = cols, .rows = rows });
+        errdefer terminal.deinit();
+
+        // Allocate session
+        const session = try self.allocator.create(Session);
+        errdefer self.allocator.destroy(session);
+
+        const id = SessionId.generate();
+
+        session.* = .{
+            .id = id,
+            .name = if (name) |n| try self.allocator.dupe(u8, n) else null,
+            .command = try std.mem.join(self.allocator, " ", command),
+            .created_at = std.time.timestamp(),
+            .terminal = terminal,
+            .pty = pty,
+            .allocator = self.allocator,
+        };
+
+        try self.sessions.put(id, session);
+        if (name) |n| {
+            try self.names.put(try self.allocator.dupe(u8, n), id);
+        }
+
+        // Start background reader thread to handle terminal queries
+        try session.startReader();
+
+        return id;
+    }
+
+    /// Resolve a session by identifier.
+    /// Returns a guard that holds the mutex lock - caller must call guard.deinit()
+    /// or use `defer guard.deinit()` to release the lock.
+    pub fn resolve(self: *SessionManager, identifier: ?[]const u8) !SessionGuard {
+        self.mutex.lock();
+        errdefer self.mutex.unlock();
+
+        const id = if (identifier) |ident| blk: {
+            // Try as UUID first
+            if (SessionId.fromString(ident)) |uuid| {
+                break :blk uuid;
+            }
+            // Try as name
+            if (self.names.get(ident)) |uuid| {
+                break :blk uuid;
+            }
+            return error.SessionNotFound;
+        } else blk: {
+            // No identifier - try "default" name
+            if (self.names.get("default")) |uuid| {
+                break :blk uuid;
+            }
+            // Or return first session
+            var it = self.sessions.keyIterator();
+            if (it.next()) |key| {
+                break :blk key.*;
+            }
+            return error.SessionNotFound;
+        };
+
+        const session = self.sessions.get(id) orelse return error.SessionNotFound;
+        return SessionGuard{ .session = session, .manager = self };
+    }
+
+    /// Get session by ID
+    pub fn get(self: *SessionManager, id: SessionId) ?*Session {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.sessions.get(id);
+    }
+
+    /// Close a session
+    pub fn close(self: *SessionManager, identifier: ?[]const u8) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const session = try self.resolveUnlocked(identifier);
+        const id = session.id;
+
+        // Remove from names map
+        if (session.name) |n| {
+            _ = self.names.remove(n);
+        }
+
+        // Remove from sessions
+        _ = self.sessions.remove(id);
+
+        // Cleanup
+        session.deinit();
+        self.allocator.destroy(session);
+    }
+
+    fn resolveUnlocked(self: *SessionManager, identifier: ?[]const u8) !*Session {
+        const id = if (identifier) |ident| blk: {
+            if (SessionId.fromString(ident)) |uuid| {
+                break :blk uuid;
+            }
+            if (self.names.get(ident)) |uuid| {
+                break :blk uuid;
+            }
+            return error.SessionNotFound;
+        } else blk: {
+            if (self.names.get("default")) |uuid| {
+                break :blk uuid;
+            }
+            var it = self.sessions.keyIterator();
+            if (it.next()) |key| {
+                break :blk key.*;
+            }
+            return error.SessionNotFound;
+        };
+
+        return self.sessions.get(id) orelse error.SessionNotFound;
+    }
+
+    /// List all sessions
+    pub fn list(self: *SessionManager, allocator: Allocator) ![]protocol.SessionInfo {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var infos = try allocator.alloc(protocol.SessionInfo, self.sessions.count());
+        var i: usize = 0;
+
+        var it = self.sessions.valueIterator();
+        while (it.next()) |session_ptr| {
+            const session = session_ptr.*;
+            const id_str = session.id.toString();
+            infos[i] = .{
+                .id = try allocator.dupe(u8, &id_str),
+                .name = if (session.name) |n| try allocator.dupe(u8, n) else null,
+                .command = try allocator.dupe(u8, session.command),
+                .created_at = session.created_at,
+                .cols = session.terminal.cols,
+                .rows = session.terminal.rows,
+            };
+            i += 1;
+        }
+
+        return infos;
+    }
+
+    /// Clean up dead sessions
+    pub fn cleanupDead(self: *SessionManager) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var dead = std.array_list.Managed(SessionId).init(self.allocator);
+        defer dead.deinit();
+
+        var it = self.sessions.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.*.pty.hasExited()) {
+                dead.append(entry.key_ptr.*) catch continue;
+            }
+        }
+
+        for (dead.items) |id| {
+            if (self.sessions.get(id)) |session| {
+                if (session.name) |n| {
+                    _ = self.names.remove(n);
+                }
+                session.deinit();
+                self.allocator.destroy(session);
+            }
+            _ = self.sessions.remove(id);
+        }
+    }
+
+    /// Wait for PTY output to settle before capturing terminal state.
+    /// The background reader thread handles actual reading and query responses.
+    pub fn drainPty(self: *SessionManager, identifier: ?[]const u8) !void {
+        var guard = try self.resolve(identifier);
+        defer guard.deinit();
+
+        // Wait briefly for the background reader to process pending output
+        var fds = [_]std.posix.pollfd{.{
+            .fd = guard.session.pty.master_fd,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+
+        // Wait up to 50ms for data to arrive, then let the reader process it
+        _ = std.posix.poll(&fds, 50) catch {};
+
+        // Give the reader thread a moment to process any pending data
+        std.Thread.sleep(10 * std.time.ns_per_ms);
+    }
+};
+
+test "session id" {
+    const id = SessionId.generate();
+    const str = id.toString();
+    const parsed = SessionId.fromString(&str);
+    try std.testing.expect(parsed != null);
+    try std.testing.expect(parsed.?.eql(id));
+}

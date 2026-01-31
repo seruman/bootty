@@ -6,14 +6,39 @@ const posix = std.posix;
 const Allocator = std.mem.Allocator;
 const daemon = @import("daemon.zig");
 const protocol = @import("protocol.zig");
+const c = @cImport({
+    @cInclude("stdlib.h");
+});
+
+pub const ParsedResponse = struct {
+    value: protocol.Response,
+    allocator: Allocator,
+    parsed: ?std.json.Parsed(protocol.Response) = null,
+    owns_id: bool = false,
+
+    pub fn deinit(self: *ParsedResponse) void {
+        if (self.parsed) |*p| {
+            p.deinit();
+        } else {
+            if (self.owns_id) {
+                self.allocator.free(self.value.id);
+            }
+            protocol.freeResponse(self.allocator, &self.value);
+        }
+    }
+};
 
 pub const Client = struct {
     allocator: Allocator,
     socket_path: []const u8,
     fd: ?posix.socket_t = null,
+    read_buf: [max_response_line_bytes]u8 = undefined,
+    read_len: usize = 0,
+    read_pos: usize = 0,
 
-    const CONNECT_TIMEOUT_MS = 5000;
-    const CONNECT_RETRY_MS = 100;
+    const connect_timeout_ms = 5000;
+    const connect_retry_ms = 100;
+    const max_response_line_bytes = 256 * 1024;
 
     pub fn init(allocator: Allocator) !Client {
         return .{
@@ -39,11 +64,11 @@ pub const Client = struct {
 
         // Wait for daemon to become available
         const start = std.time.milliTimestamp();
-        while (std.time.milliTimestamp() - start < CONNECT_TIMEOUT_MS) {
+        while (std.time.milliTimestamp() - start < connect_timeout_ms) {
             if (self.tryConnect()) {
                 return;
             }
-            std.Thread.sleep(CONNECT_RETRY_MS * std.time.ns_per_ms);
+            std.Thread.sleep(connect_retry_ms * std.time.ns_per_ms);
         }
 
         return error.DaemonStartFailed;
@@ -63,6 +88,8 @@ pub const Client = struct {
         };
 
         self.fd = fd;
+        self.read_len = 0;
+        self.read_pos = 0;
         return true;
     }
 
@@ -82,18 +109,23 @@ pub const Client = struct {
             // Child process - become daemon
 
             // Create new session
-            _ = posix.setsid() catch {};
+            _ = posix.setsid() catch |err| {
+                std.debug.print("bootty: setsid failed: {}\n", .{err});
+                posix.exit(1);
+            };
 
-            // Close standard file descriptors
+            // Close stdin/stdout; keep stderr for logging unless daemon redirects.
             posix.close(0);
             posix.close(1);
-            posix.close(2);
 
-            // Open /dev/null for stdin, log file for stdout/stderr
-            _ = posix.open("/dev/null", .{ .ACCMODE = .RDONLY }, 0) catch {};
-            _ = posix.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0) catch {};
-            _ = posix.open("/tmp/bootty-debug.log", .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644) catch {
-                _ = posix.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0) catch {};
+            // Open /dev/null for stdin/stdout
+            _ = posix.open("/dev/null", .{ .ACCMODE = .RDONLY }, 0) catch |err| {
+                std.debug.print("bootty: open /dev/null failed: {}\n", .{err});
+                posix.exit(1);
+            };
+            _ = posix.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0) catch |err| {
+                std.debug.print("bootty: open /dev/null failed: {}\n", .{err});
+                posix.exit(1);
             };
 
             // Exec daemon mode using execve with inherited environment
@@ -120,9 +152,9 @@ pub const Client = struct {
             posix.close(fd);
             self.fd = null;
         }
+        self.read_len = 0;
+        self.read_pos = 0;
     }
-
-    pub const ParsedResponse = std.json.Parsed(protocol.Response);
 
     /// Send a request and wait for response
     pub fn request(self: *Client, cmd: protocol.Command) !ParsedResponse {
@@ -138,7 +170,7 @@ pub const Client = struct {
             id_hex[i * 2 + 1] = hex_chars[byte & 0x0f];
         }
 
-        const req = protocol.Request{
+        const req: protocol.Request = .{
             .id = &id_hex,
             .command = cmd,
         };
@@ -151,31 +183,103 @@ pub const Client = struct {
         try writeAll(fd, json);
         try writeAll(fd, "\n");
 
-        // Read response
-        var buf: [1024 * 1024]u8 = undefined;
-        var total: usize = 0;
+        const first_line = try self.readLine(fd);
+        defer self.allocator.free(first_line);
 
-        while (total < buf.len) {
-            const n = try posix.read(fd, buf[total..]);
-            if (n == 0) break;
-            total += n;
+        var parsed = try protocol.parseResponse(self.allocator, first_line);
+        if (parsed.value.result) |result| {
+            if (result == .screenshot_begin) {
+                const begin = result.screenshot_begin;
+                const id_copy = try self.allocator.dupe(u8, parsed.value.id);
+                parsed.deinit();
 
-            if (std.mem.indexOfScalar(u8, buf[0..total], '\n')) |_| {
-                break;
+                var content = std.array_list.Managed(u8).init(self.allocator);
+                errdefer content.deinit();
+                var chunk_count: u32 = 0;
+
+                while (true) {
+                    const line = try self.readLine(fd);
+                    defer self.allocator.free(line);
+
+                    var part = try protocol.parseResponse(self.allocator, line);
+                    defer part.deinit();
+
+                    if (part.value.result) |part_result| {
+                        switch (part_result) {
+                            .screenshot_chunk => |chunk| {
+                                try content.appendSlice(chunk.data);
+                                chunk_count += 1;
+                            },
+                            .screenshot_end => |end| {
+                                if (end.chunks != chunk_count or end.total_bytes != content.items.len) {
+                                    return error.StreamMismatch;
+                                }
+                                break;
+                            },
+                            else => return error.UnexpectedResponse,
+                        }
+                    } else {
+                        return error.UnexpectedResponse;
+                    }
+                }
+
+                const final_screenshot: protocol.Screenshot = .{
+                    .format = begin.format,
+                    .cols = begin.cols,
+                    .rows = begin.rows,
+                    .cursor = begin.cursor,
+                    .content = try content.toOwnedSlice(),
+                };
+
+                return .{
+                    .value = .{
+                        .id = id_copy,
+                        .success = true,
+                        .result = .{ .screenshot = final_screenshot },
+                        .@"error" = null,
+                    },
+                    .allocator = self.allocator,
+                    .parsed = null,
+                    .owns_id = true,
+                };
             }
         }
 
-        if (total == 0) return error.EmptyResponse;
+        return .{
+            .value = parsed.value,
+            .allocator = self.allocator,
+            .parsed = parsed,
+            .owns_id = false,
+        };
+    }
 
-        // Check for buffer overflow - response too large to fit
-        if (total == buf.len and std.mem.indexOfScalar(u8, buf[0..total], '\n') == null) {
-            return error.ResponseTooLarge;
+    fn readLine(self: *Client, fd: posix.socket_t) ![]u8 {
+        var line = std.array_list.Managed(u8).init(self.allocator);
+        errdefer line.deinit();
+
+        while (true) {
+            if (self.read_pos < self.read_len) {
+                const slice = self.read_buf[self.read_pos..self.read_len];
+                if (std.mem.indexOfScalar(u8, slice, '\n')) |idx| {
+                    try line.appendSlice(slice[0..idx]);
+                    self.read_pos += idx + 1;
+                    return line.toOwnedSlice();
+                }
+                try line.appendSlice(slice);
+                self.read_pos = self.read_len;
+                if (line.items.len > max_response_line_bytes) {
+                    return error.ResponseTooLarge;
+                }
+            }
+
+            const n = try posix.read(fd, self.read_buf[0..]);
+            if (n == 0) break;
+            self.read_len = n;
+            self.read_pos = 0;
         }
 
-        const line_end = std.mem.indexOfScalar(u8, buf[0..total], '\n') orelse total;
-
-        // Parse response
-        return try protocol.parseResponse(self.allocator, buf[0..line_end]);
+        if (line.items.len == 0) return error.EmptyResponse;
+        return line.toOwnedSlice();
     }
 
     // Convenience methods for common operations
@@ -294,3 +398,56 @@ pub const Client = struct {
         }
     }
 };
+
+test "e2e spawn wait shutdown" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const socket_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/bootty.sock", .{tmp.sub_path});
+    defer allocator.free(socket_path);
+    const socket_path_z = try allocator.dupeZ(u8, socket_path);
+    defer allocator.free(socket_path_z);
+
+    if (c.setenv("BOOTTY_SOCKET", socket_path_z.ptr, 1) != 0) {
+        return error.EnvironmentFailure;
+    }
+    defer _ = c.unsetenv("BOOTTY_SOCKET");
+
+    var d = try daemon.Daemon.init(allocator);
+    defer d.deinit();
+    try d.start();
+
+    const run_thread = try std.Thread.spawn(.{}, struct {
+        fn run(ctx: *daemon.Daemon) void {
+            ctx.run() catch |err| {
+                std.debug.print("daemon run failed: {}\n", .{err});
+            };
+        }
+    }.run, .{&d});
+    defer {
+        d.stop();
+        run_thread.join();
+    }
+
+    var client = try Client.init(allocator);
+    defer client.deinit();
+    try client.connect();
+
+    var spawn_resp = try client.spawn("/bin/sh", &[_][]const u8{ "-c", "printf ready" }, null, null, null, null);
+    defer spawn_resp.deinit();
+
+    const session_id = spawn_resp.value.result.?.session_created.session_id;
+    const session_copy = try allocator.dupe(u8, session_id);
+    defer allocator.free(session_copy);
+
+    var wait_resp = try client.wait(session_copy, "ready", false, 2000);
+    defer wait_resp.deinit();
+
+    try std.testing.expect(wait_resp.value.result.?.wait.found);
+
+    var close_resp = try client.closeSession(session_copy);
+    defer close_resp.deinit();
+    var shutdown_resp = try client.shutdown();
+    defer shutdown_resp.deinit();
+}

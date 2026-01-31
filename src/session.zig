@@ -21,6 +21,7 @@ pub const Session = struct {
     read_thread: ?std.Thread = null,
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
     terminal_mutex: std.Thread.Mutex = .{},
+    pending_resize: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
     // Persistent VT parser state (survives across reads so split escape
     // sequences are handled correctly)
@@ -31,7 +32,7 @@ pub const Session = struct {
         pty: *Pty,
 
         fn writeToPty(ctx: ?*anyopaque, data: []const u8) anyerror!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const self: *WriteCtx = @ptrCast(@alignCast(ctx));
             _ = self.pty.write(data) catch |err| {
                 std.log.err("PTY write error: {}", .{err});
             };
@@ -239,7 +240,7 @@ pub const SessionManager = struct {
     mutex: std.Thread.Mutex = .{},
     last_session: ?SessionId = null,
 
-    const MAX_SESSIONS = 100;
+    const max_sessions = 100;
 
     pub fn init(allocator: Allocator) SessionManager {
         return .{
@@ -277,7 +278,7 @@ pub const SessionManager = struct {
         defer self.mutex.unlock();
 
         // Check limits
-        if (self.sessions.count() >= MAX_SESSIONS) {
+        if (self.sessions.count() >= max_sessions) {
             return error.TooManySessions;
         }
 
@@ -369,7 +370,7 @@ pub const SessionManager = struct {
         };
 
         const session = self.sessions.get(id) orelse return error.SessionNotFound;
-        return SessionGuard{ .session = session, .manager = self };
+        return .{ .session = session, .manager = self };
     }
 
     /// Get session by ID

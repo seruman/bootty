@@ -5,6 +5,7 @@ const std = @import("std");
 const ghostty_vt = @import("ghostty-vt");
 
 const modes = ghostty_vt.modes;
+const log = std.log.scoped(.vt_handler);
 
 /// Write callback function type for sending responses back to PTY.
 pub const WriteFn = *const fn (ctx: ?*anyopaque, data: []const u8) anyerror!void;
@@ -150,7 +151,9 @@ pub const Handler = struct {
             .configure_charset => self.terminal.configureCharset(value.slot, value.charset),
             .set_attribute => switch (value) {
                 .unknown => {},
-                else => self.terminal.setAttribute(value) catch {},
+                else => self.terminal.setAttribute(value) catch |err| {
+                    log.warn("Failed to set attribute: {}", .{err});
+                },
             },
             .protected_mode_off => self.terminal.setProtectedMode(.off),
             .protected_mode_iso => self.terminal.setProtectedMode(.iso),
@@ -405,11 +408,13 @@ test "handler responds to DA1 query" {
     var response_len: usize = 0;
 
     const TestCtx = struct {
+        const Self = @This();
+
         buf: *[64]u8,
         len: *usize,
 
         fn writeFn(ctx_ptr: ?*anyopaque, data: []const u8) !void {
-            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            const self: *Self = @ptrCast(@alignCast(ctx_ptr));
             @memcpy(self.buf[self.len.*..][0..data.len], data);
             self.len.* += data.len;
         }
@@ -442,11 +447,13 @@ test "handler responds to cursor position query" {
     var response_len: usize = 0;
 
     const TestCtx = struct {
+        const Self = @This();
+
         buf: *[64]u8,
         len: *usize,
 
         fn writeFn(ctx_ptr: ?*anyopaque, data: []const u8) !void {
-            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            const self: *Self = @ptrCast(@alignCast(ctx_ptr));
             @memcpy(self.buf[self.len.*..][0..data.len], data);
             self.len.* += data.len;
         }

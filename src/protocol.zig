@@ -111,6 +111,9 @@ pub const Response = struct {
 pub const Result = union(enum) {
     session_created: SessionCreated,
     screenshot: Screenshot,
+    screenshot_begin: ScreenshotBegin,
+    screenshot_chunk: ScreenshotChunk,
+    screenshot_end: ScreenshotEnd,
     sessions: []const SessionInfo,
     wait: WaitResult,
     ok: []const u8,
@@ -127,6 +130,24 @@ pub const Screenshot = struct {
     rows: u16,
     cursor: CursorPosition,
     content: []const u8,
+};
+
+pub const ScreenshotBegin = struct {
+    format: ScreenshotFormat,
+    cols: u16,
+    rows: u16,
+    cursor: CursorPosition,
+    total_bytes: u64,
+};
+
+pub const ScreenshotChunk = struct {
+    index: u32,
+    data: []const u8,
+};
+
+pub const ScreenshotEnd = struct {
+    chunks: u32,
+    total_bytes: u64,
 };
 
 pub const CursorPosition = struct {
@@ -186,6 +207,28 @@ pub fn parseResponse(allocator: Allocator, json_data: []const u8) !std.json.Pars
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     });
+}
+
+pub fn freeResponse(allocator: Allocator, response: *Response) void {
+    if (response.result) |result| {
+        switch (result) {
+            .session_created => |sc| allocator.free(sc.session_id),
+            .screenshot => |s| allocator.free(s.content),
+            .screenshot_chunk => |chunk| allocator.free(chunk.data),
+            .sessions => |sessions| {
+                for (sessions) |s| {
+                    allocator.free(s.id);
+                    if (s.name) |n| allocator.free(n);
+                    allocator.free(s.command);
+                }
+                allocator.free(sessions);
+            },
+            .wait => |w| {
+                if (w.matched_text) |mt| allocator.free(mt);
+            },
+            else => {},
+        }
+    }
 }
 
 // Response builders

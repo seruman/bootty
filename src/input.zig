@@ -301,7 +301,12 @@ pub fn encodeMouse(
         .sgr => {
             // SGR format: CSI < Cb ; Cx ; Cy M (press) or m (release)
             const suffix: u8 = if (press) 'M' else 'm';
-            const len = std.fmt.bufPrint(buf, "\x1b[<{d};{d};{d}{c}", .{ cb, col + 1, row + 1, suffix }) catch return null;
+            const len = std.fmt.bufPrint(buf, "\x1b[<{d};{d};{d}{c}", .{
+                cb,
+                col + 1,
+                row + 1,
+                suffix,
+            }) catch return null;
             return len;
         },
         .x10 => {

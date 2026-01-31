@@ -17,12 +17,14 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Client = @import("client.zig").Client;
+const client_mod = @import("client.zig");
+const Client = client_mod.Client;
+const ParsedResponse = client_mod.ParsedResponse;
 const Daemon = @import("daemon.zig").Daemon;
 const protocol = @import("protocol.zig");
 
 pub fn main() !void {
-    var gpa: std.heap.GeneralPurposeAllocator(.{}) = .{};
+    var gpa = std.heap.DebugAllocator(.{}).init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -38,7 +40,10 @@ pub fn main() !void {
 
     if (std.mem.eql(u8, command, "daemon")) {
         try runDaemon(allocator);
-    } else if (std.mem.eql(u8, command, "help") or std.mem.eql(u8, command, "--help") or std.mem.eql(u8, command, "-h")) {
+    } else if (std.mem.eql(u8, command, "help") or
+        std.mem.eql(u8, command, "--help") or
+        std.mem.eql(u8, command, "-h"))
+    {
         try printUsage();
     } else {
         try runClient(allocator, command, args[2..]);
@@ -46,11 +51,29 @@ pub fn main() !void {
 }
 
 fn runDaemon(allocator: Allocator) !void {
+    setupDaemonLogging();
     var d = try Daemon.init(allocator);
     defer d.deinit();
 
     try d.start();
     try d.run();
+}
+
+fn setupDaemonLogging() void {
+    if (std.posix.getenv("BOOTTY_LOG_PATH")) |path| {
+        const fd = std.posix.openZ(
+            path,
+            .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true },
+            0o644,
+        ) catch |err| {
+            std.debug.print("bootty: failed to open log file {s}: {}\n", .{ path, err });
+            return;
+        };
+        defer std.posix.close(fd);
+        _ = std.posix.dup2(fd, std.posix.STDERR_FILENO) catch |err| {
+            std.debug.print("bootty: failed to redirect stderr: {}\n", .{err});
+        };
+    }
 }
 
 fn runClient(allocator: Allocator, command: []const u8, args: []const []const u8) !void {
@@ -69,7 +92,7 @@ fn dispatchCommand(
     client: *Client,
     command: []const u8,
     args: []const []const u8,
-) !Client.ParsedResponse {
+) !ParsedResponse {
     if (std.mem.eql(u8, command, "spawn")) {
         return handleSpawn(allocator, client, args);
     } else if (std.mem.eql(u8, command, "type")) {
@@ -99,7 +122,7 @@ fn dispatchCommand(
     }
 }
 
-fn handleSpawn(allocator: Allocator, client: *Client, args: []const []const u8) !Client.ParsedResponse {
+fn handleSpawn(allocator: Allocator, client: *Client, args: []const []const u8) !ParsedResponse {
     var shell: ?[]const u8 = null;
     var name: ?[]const u8 = null;
     var cols: ?u16 = null;
@@ -140,7 +163,7 @@ fn handleSpawn(allocator: Allocator, client: *Client, args: []const []const u8) 
     return client.spawn(shell, cmd_args, name, cols, rows, cwd);
 }
 
-fn handleType(client: *Client, args: []const []const u8) !Client.ParsedResponse {
+fn handleType(client: *Client, args: []const []const u8) !ParsedResponse {
     var session: ?[]const u8 = null;
     var text: ?[]const u8 = null;
 
@@ -165,7 +188,7 @@ fn handleType(client: *Client, args: []const []const u8) !Client.ParsedResponse 
     return client.sendText(session, text.?);
 }
 
-fn handleKey(allocator: Allocator, client: *Client, args: []const []const u8) !Client.ParsedResponse {
+fn handleKey(allocator: Allocator, client: *Client, args: []const []const u8) !ParsedResponse {
     var session: ?[]const u8 = null;
     var keys = std.array_list.Managed([]const u8).init(allocator);
     defer keys.deinit();
@@ -189,7 +212,7 @@ fn handleKey(allocator: Allocator, client: *Client, args: []const []const u8) !C
     return client.sendKeys(session, keys.items);
 }
 
-fn handleScreenshot(client: *Client, args: []const []const u8) !Client.ParsedResponse {
+fn handleScreenshot(client: *Client, args: []const []const u8) !ParsedResponse {
     var session: ?[]const u8 = null;
     var format: protocol.ScreenshotFormat = .text;
 
@@ -223,7 +246,7 @@ fn handleScreenshot(client: *Client, args: []const []const u8) !Client.ParsedRes
     return client.screenshot(session, format);
 }
 
-fn handleWait(client: *Client, args: []const []const u8) !Client.ParsedResponse {
+fn handleWait(client: *Client, args: []const []const u8) !ParsedResponse {
     var session: ?[]const u8 = null;
     var pattern: ?[]const u8 = null;
     var regex: bool = false;
@@ -256,7 +279,7 @@ fn handleWait(client: *Client, args: []const []const u8) !Client.ParsedResponse 
     return client.wait(session, pattern.?, regex, timeout_ms);
 }
 
-fn handleResize(client: *Client, args: []const []const u8) !Client.ParsedResponse {
+fn handleResize(client: *Client, args: []const []const u8) !ParsedResponse {
     var session: ?[]const u8 = null;
     var cols: ?u16 = null;
     var rows: ?u16 = null;
@@ -286,7 +309,7 @@ fn handleResize(client: *Client, args: []const []const u8) !Client.ParsedRespons
     return client.resize(session, cols.?, rows.?);
 }
 
-fn handleKill(client: *Client, args: []const []const u8) !Client.ParsedResponse {
+fn handleKill(client: *Client, args: []const []const u8) !ParsedResponse {
     var session: ?[]const u8 = null;
 
     for (args) |arg| {
@@ -299,7 +322,7 @@ fn handleKill(client: *Client, args: []const []const u8) !Client.ParsedResponse 
     return client.closeSession(session);
 }
 
-fn handleClick(client: *Client, args: []const []const u8) !Client.ParsedResponse {
+fn handleClick(client: *Client, args: []const []const u8) !ParsedResponse {
     var session: ?[]const u8 = null;
     var row: ?u16 = null;
     var col: ?u16 = null;
@@ -351,7 +374,7 @@ fn handleClick(client: *Client, args: []const []const u8) !Client.ParsedResponse
     });
 }
 
-fn handleScroll(client: *Client, args: []const []const u8) !Client.ParsedResponse {
+fn handleScroll(client: *Client, args: []const []const u8) !ParsedResponse {
     var session: ?[]const u8 = null;
     var direction: ?protocol.ScrollDirection = null;
     var amount: u32 = 1;
@@ -406,6 +429,10 @@ fn printResponse(allocator: Allocator, response: protocol.Response) !void {
             .screenshot => |ss| {
                 try stdout.writeAll(ss.content);
             },
+            .screenshot_begin,
+            .screenshot_chunk,
+            .screenshot_end,
+            => {},
             .sessions => |sessions| {
                 if (sessions.len == 0) {
                     try stdout.print("No active sessions\n", .{});

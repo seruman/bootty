@@ -9,6 +9,7 @@ const protocol = @import("protocol.zig");
 const screen_export = @import("export.zig");
 const input = @import("input.zig");
 const mvzr = @import("mvzr");
+const log = std.log.scoped(.daemon);
 
 pub const Daemon = struct {
     allocator: Allocator,
@@ -19,8 +20,12 @@ pub const Daemon = struct {
     running: bool = false,
     last_activity: i64 = 0,
 
-    const IDLE_TIMEOUT_SECS = 300; // 5 minutes
-    const MAX_REQUEST_SIZE = 1024 * 1024; // 1 MB
+    const idle_timeout_secs = 300; // 5 minutes
+    const max_request_size = 1024 * 1024; // 1 MB
+    const client_read_timeout_ms = 5000;
+    const max_response_bytes = 512 * 1024; // 512 KB
+    const screenshot_chunk_bytes = 64 * 1024;
+    const resize_coalesce_ms = 25;
 
     pub fn init(allocator: Allocator) !Daemon {
         const socket_path = try getSocketPath(allocator);
@@ -45,7 +50,9 @@ pub const Daemon = struct {
     /// Start the daemon server
     pub fn start(self: *Daemon) !void {
         // Remove stale socket if exists
-        std.fs.cwd().deleteFile(self.socket_path) catch {};
+        std.fs.cwd().deleteFile(self.socket_path) catch |err| {
+            log.warn("Failed to remove stale socket: {}", .{err});
+        };
 
         // Create socket
         const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
@@ -82,7 +89,7 @@ pub const Daemon = struct {
             // Check idle timeout
             if (self.sessions.sessions.count() == 0) {
                 const now = std.time.timestamp();
-                if (now - self.last_activity > IDLE_TIMEOUT_SECS) {
+                if (now - self.last_activity > idle_timeout_secs) {
                     std.log.info("Idle timeout, shutting down", .{});
                     break;
                 }
@@ -134,16 +141,27 @@ pub const Daemon = struct {
 
     /// Handle a single client connection
     fn handleClient(self: *Daemon, fd: posix.socket_t) !void {
-        var buf: [MAX_REQUEST_SIZE]u8 = undefined;
+        var buf: [max_request_size]u8 = undefined;
         var total: usize = 0;
+        const deadline = std.time.milliTimestamp() + client_read_timeout_ms;
+        var poll_fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
 
-        // Read until newline
+        // Read until newline or timeout
         while (total < buf.len) {
+            const now = std.time.milliTimestamp();
+            if (now >= deadline) {
+                try self.sendErrorResponse(fd, "unknown", .timeout, "Request timeout");
+                return error.ClientTimeout;
+            }
+            const remaining_ms: i32 = @intCast(@max(@as(i64, 1), deadline - now));
+            const ready = try posix.poll(poll_fds[0..], remaining_ms);
+            if (ready == 0) {
+                continue;
+            }
             const n = try posix.read(fd, buf[total..]);
             if (n == 0) break;
             total += n;
 
-            // Check for newline
             if (std.mem.indexOfScalar(u8, buf[0..total], '\n')) |_| {
                 break;
             }
@@ -151,45 +169,116 @@ pub const Daemon = struct {
 
         if (total == 0) return;
 
-        // Find the newline
+        if (std.mem.indexOfScalar(u8, buf[0..total], '\n') == null and total == buf.len) {
+            try self.sendErrorResponse(fd, "unknown", .invalid_input, "Request too large");
+            return error.RequestTooLarge;
+        }
+
         const line_end = std.mem.indexOfScalar(u8, buf[0..total], '\n') orelse total;
         const line = buf[0..line_end];
 
-        // Parse and handle request
         var response = self.handleRequest(line);
         defer self.freeResponse(&response);
 
-        // Serialize response
-        const response_json = protocol.serialize(self.allocator, response) catch |err| {
-            std.log.err("Failed to serialize response: {}", .{err});
-            return;
-        };
-        defer self.allocator.free(response_json);
-
-        // Send response
-        _ = try posix.write(fd, response_json);
-        _ = try posix.write(fd, "\n");
-    }
-
-    /// Free dynamically allocated response data
-    fn freeResponse(self: *Daemon, response: *protocol.Response) void {
         if (response.result) |result| {
             switch (result) {
-                .session_created => |sc| self.allocator.free(sc.session_id),
-                .sessions => |sessions| {
-                    for (sessions) |s| {
-                        self.allocator.free(s.id);
-                        if (s.name) |n| self.allocator.free(n);
-                        self.allocator.free(s.command);
+                .screenshot => |screenshot| {
+                    if (screenshot.content.len > max_response_bytes) {
+                        try self.sendScreenshotStream(fd, response.id, screenshot);
+                        return;
                     }
-                    self.allocator.free(sessions);
-                },
-                .wait => |w| {
-                    if (w.matched_text) |mt| self.allocator.free(mt);
                 },
                 else => {},
             }
         }
+
+        try self.sendResponse(fd, response);
+    }
+
+    fn sendResponse(self: *Daemon, fd: posix.socket_t, response: protocol.Response) !void {
+        const response_json = protocol.serialize(self.allocator, response) catch |err| {
+            std.log.err("Failed to serialize response: {}", .{err});
+            return err;
+        };
+        defer self.allocator.free(response_json);
+
+        try writeAll(fd, response_json);
+        try writeAll(fd, "\n");
+    }
+
+    fn writeAll(fd: posix.socket_t, data: []const u8) !void {
+        var written: usize = 0;
+        while (written < data.len) {
+            written += try posix.write(fd, data[written..]);
+        }
+    }
+
+    fn sendErrorResponse(
+        self: *Daemon,
+        fd: posix.socket_t,
+        id: []const u8,
+        code: protocol.ErrorCode,
+        message: []const u8,
+    ) !void {
+        const response: protocol.Response = .{
+            .id = id,
+            .success = false,
+            .@"error" = .{ .code = code, .message = message },
+        };
+        try self.sendResponse(fd, response);
+    }
+
+    fn sendScreenshotStream(self: *Daemon, fd: posix.socket_t, id: []const u8, screenshot: protocol.Screenshot) !void {
+        const begin: protocol.Response = .{
+            .id = id,
+            .success = true,
+            .result = .{
+                .screenshot_begin = .{
+                    .format = screenshot.format,
+                    .cols = screenshot.cols,
+                    .rows = screenshot.rows,
+                    .cursor = screenshot.cursor,
+                    .total_bytes = @intCast(screenshot.content.len),
+                },
+            },
+        };
+        try self.sendResponse(fd, begin);
+
+        var index: u32 = 0;
+        var offset: usize = 0;
+        while (offset < screenshot.content.len) {
+            const next = @min(offset + screenshot_chunk_bytes, screenshot.content.len);
+            const chunk: protocol.Response = .{
+                .id = id,
+                .success = true,
+                .result = .{
+                    .screenshot_chunk = .{
+                        .index = index,
+                        .data = screenshot.content[offset..next],
+                    },
+                },
+            };
+            try self.sendResponse(fd, chunk);
+            index += 1;
+            offset = next;
+        }
+
+        const end: protocol.Response = .{
+            .id = id,
+            .success = true,
+            .result = .{
+                .screenshot_end = .{
+                    .chunks = index,
+                    .total_bytes = @intCast(screenshot.content.len),
+                },
+            },
+        };
+        try self.sendResponse(fd, end);
+    }
+
+    /// Free dynamically allocated response data
+    fn freeResponse(self: *Daemon, response: *protocol.Response) void {
+        protocol.freeResponse(self.allocator, response);
     }
 
     /// Handle a parsed request
@@ -378,29 +467,54 @@ pub const Daemon = struct {
         };
         defer guard.deinit();
 
-        std.log.info("handleResize: cols={} rows={}", .{ params.cols, params.rows });
+        const packed_size: u32 = (@as(u32, params.cols) << 16) | @as(u32, params.rows);
+        guard.session.pending_resize.store(packed_size, .seq_cst);
+        std.Thread.sleep(resize_coalesce_ms * std.time.ns_per_ms);
+
+        const latest = guard.session.pending_resize.load(.seq_cst);
+        const cols: u16 = @intCast(latest >> 16);
+        const rows: u16 = @intCast(latest & 0xffff);
+
+        if (cols == 0 or rows == 0) {
+            return errorResponse(id, .invalid_input, "Invalid resize dimensions");
+        }
 
         // Resize terminal emulator first (prepare the canvas), then PTY
         // (trigger SIGWINCH so the child redraws into the correctly-sized emulator)
+        std.log.info("handleResize: cols={} rows={}", .{ cols, rows });
         guard.session.terminal_mutex.lock();
-        guard.session.terminal.resize(params.cols, params.rows) catch {
+        if (cols == guard.session.terminal.cols and rows == guard.session.terminal.rows) {
+            guard.session.terminal_mutex.unlock();
+            return .{
+                .id = id,
+                .success = true,
+                .result = .{ .ok = "Resized" },
+            };
+        }
+
+        guard.session.terminal.resize(cols, rows) catch {
             guard.session.terminal_mutex.unlock();
             return errorResponse(id, .internal, "Failed to resize terminal");
         };
-        std.log.info("handleResize: terminal resized to {}x{}", .{ guard.session.terminal.cols, guard.session.terminal.rows });
+        std.log.info("handleResize: terminal resized to {}x{}", .{
+            guard.session.terminal.cols,
+            guard.session.terminal.rows,
+        });
         const in_band_size = guard.session.terminal.inner.modes.get(.in_band_size_reports);
         guard.session.terminal_mutex.unlock();
 
-        guard.session.pty.resize(params.rows, params.cols) catch {
+        guard.session.pty.resize(rows, cols) catch {
             return errorResponse(id, .internal, "Failed to resize PTY");
         };
         std.log.info("handleResize: PTY resized, readThread running={}", .{guard.session.running.load(.seq_cst)});
 
         if (in_band_size) {
             var buf: [64]u8 = undefined;
-            const report = std.fmt.bufPrint(&buf, "\x1b[48;{};{};0;0t", .{ params.rows, params.cols }) catch null;
+            const report = std.fmt.bufPrint(&buf, "\x1b[48;{};{};0;0t", .{ rows, cols }) catch null;
             if (report) |msg| {
-                _ = guard.session.pty.write(msg) catch {};
+                _ = guard.session.pty.write(msg) catch |err| {
+                    log.warn("Failed to send in-band size report: {}", .{err});
+                };
             }
         }
 
@@ -415,6 +529,13 @@ pub const Daemon = struct {
         const timeout_ms = params.timeout_ms orelse 30000;
         const start_time = std.time.milliTimestamp();
         const deadline = start_time + @as(i64, @intCast(timeout_ms));
+        var regex: ?mvzr.Regex = null;
+
+        if (params.regex) {
+            regex = mvzr.Regex.compile(params.pattern) orelse {
+                return errorResponse(id, .invalid_input, "Invalid regex pattern");
+            };
+        }
 
         while (std.time.milliTimestamp() < deadline) {
             // Scoped block to release guard before sleeping
@@ -433,23 +554,8 @@ pub const Daemon = struct {
                 };
                 defer self.allocator.free(text);
 
-                // Check for pattern match - only allocate matched_text for regex
-                // (substring matches are redundant since caller knows the pattern)
-                const match_result: struct { found: bool, text: ?[]const u8 } = if (params.regex) blk: {
-                    const regex = mvzr.Regex.compile(params.pattern) orelse {
-                        return errorResponse(id, .invalid_input, "Invalid regex pattern");
-                    };
-                    if (regex.match(text)) |m| {
-                        const duped = self.allocator.dupe(u8, m.slice) catch {
-                            return errorResponse(id, .internal, "Failed to allocate matched text");
-                        };
-                        break :blk .{ .found = true, .text = duped };
-                    }
-                    break :blk .{ .found = false, .text = null };
-                } else blk: {
-                    // Substring match: no allocation needed, caller knows the pattern
-                    const found = std.mem.indexOf(u8, text, params.pattern) != null;
-                    break :blk .{ .found = found, .text = null };
+                const match_result = self.matchWait(params, text, if (regex) |*r| r else null) catch {
+                    return errorResponse(id, .internal, "Failed to match pattern");
                 };
 
                 if (match_result.found) {
@@ -472,6 +578,26 @@ pub const Daemon = struct {
         }
 
         return errorResponse(id, .timeout, "Pattern not found within timeout");
+    }
+
+    fn matchWait(
+        self: *Daemon,
+        params: protocol.WaitParams,
+        text: []const u8,
+        regex: ?*const mvzr.Regex,
+    ) !struct { found: bool, text: ?[]const u8 } {
+        if (regex) |re| {
+            if (re.match(text)) |m| {
+                const duped = self.allocator.dupe(u8, m.slice) catch {
+                    return error.OutOfMemory;
+                };
+                return .{ .found = true, .text = duped };
+            }
+            return .{ .found = false, .text = null };
+        }
+
+        const found = std.mem.indexOf(u8, text, params.pattern) != null;
+        return .{ .found = found, .text = null };
     }
 
     fn handleScroll(self: *Daemon, id: []const u8, params: protocol.ScrollParams) protocol.Response {
@@ -560,8 +686,12 @@ pub const Daemon = struct {
         }
 
         // Clean up files
-        std.fs.cwd().deleteFile(self.socket_path) catch {};
-        std.fs.cwd().deleteFile(self.pid_path) catch {};
+        std.fs.cwd().deleteFile(self.socket_path) catch |err| {
+            log.warn("Failed to remove socket: {}", .{err});
+        };
+        std.fs.cwd().deleteFile(self.pid_path) catch |err| {
+            log.warn("Failed to remove pid file: {}", .{err});
+        };
     }
 
     fn writePidFile(self: *Daemon) !void {

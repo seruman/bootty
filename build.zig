@@ -6,6 +6,7 @@ pub fn build(b: *std.Build) void {
 
     const run_step = b.step("run", "Run the CLI");
     const test_step = b.step("test", "Run unit tests");
+    const fmt_step = b.step("fmt", "Format Zig code");
 
     // Create the main module
     const exe_mod = b.createModule(.{
@@ -36,6 +37,9 @@ pub fn build(b: *std.Build) void {
     run_cmd.step.dependOn(b.getInstallStep());
     if (b.args) |args| run_cmd.addArgs(args);
     run_step.dependOn(&run_cmd.step);
+
+    const fmt_cmd = b.addSystemCommand(&.{ "zig", "fmt", "build.zig", "src" });
+    fmt_step.dependOn(&fmt_cmd.step);
 
     // Tests
     const exe_unit_tests = b.addTest(.{

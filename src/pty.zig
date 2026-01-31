@@ -2,9 +2,12 @@
 //! Handles spawning child processes with proper terminal setup.
 
 const std = @import("std");
+const builtin = @import("builtin");
+
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
-const builtin = @import("builtin");
+const Terminal = @import("terminal.zig").Terminal;
+const vt_handler = @import("vt_handler.zig");
 
 const log = std.log.scoped(.pty);
 
@@ -43,22 +46,12 @@ pub const Pty = struct {
     slave_name: [128]u8 = [_]u8{0} ** 128,
     slave_name_len: usize = 0,
 
-    pub const Error = error{
-        OpenPtyFailed,
-        ForkFailed,
-        ExecFailed,
-        SetSidFailed,
-        IoctlFailed,
-        SetFlagsFailed,
-        ChdirFailed,
-    } || posix.OpenError || posix.UnexpectedError;
-
     /// Open a new PTY pair
-    pub fn open(rows: u16, cols: u16) Error!Pty {
+    pub fn open(rows: u16, cols: u16) !Pty {
         var master_fd: c_int = undefined;
         var slave_fd: c_int = undefined;
 
-        var ws = winsize{
+        var ws: winsize = .{
             .ws_row = rows,
             .ws_col = cols,
             .ws_xpixel = 0,
@@ -67,7 +60,7 @@ pub const Pty = struct {
 
         var name_buf: [128]u8 = undefined;
         if (c.openpty(&master_fd, &slave_fd, @ptrCast(&name_buf), null, @ptrCast(&ws)) < 0) {
-            return Error.OpenPtyFailed;
+            return error.OpenPtyFailed;
         }
         errdefer {
             posix.close(master_fd);
@@ -76,30 +69,30 @@ pub const Pty = struct {
 
         // Set CLOEXEC on master fd - only slave should be inherited by child
         const flags = posix.fcntl(master_fd, posix.F.GETFD, 0) catch {
-            return Error.SetFlagsFailed;
+            return error.SetFlagsFailed;
         };
         _ = posix.fcntl(master_fd, posix.F.SETFD, flags | posix.FD_CLOEXEC) catch {
-            return Error.SetFlagsFailed;
+            return error.SetFlagsFailed;
         };
 
         // Set non-blocking on master
         const fl_flags = posix.fcntl(master_fd, posix.F.GETFL, 0) catch {
-            return Error.SetFlagsFailed;
+            return error.SetFlagsFailed;
         };
         var fl_o: posix.O = @bitCast(@as(u32, @intCast(fl_flags)));
         fl_o.NONBLOCK = true;
         _ = posix.fcntl(master_fd, posix.F.SETFL, @as(u32, @bitCast(fl_o))) catch {
-            return Error.SetFlagsFailed;
+            return error.SetFlagsFailed;
         };
 
         // Enable UTF-8 mode
         var attrs: c.termios = undefined;
         if (c.tcgetattr(master_fd, &attrs) != 0) {
-            return Error.OpenPtyFailed;
+            return error.OpenPtyFailed;
         }
         attrs.c_iflag |= c.IUTF8;
         if (c.tcsetattr(master_fd, c.TCSANOW, &attrs) != 0) {
-            return Error.OpenPtyFailed;
+            return error.OpenPtyFailed;
         }
 
         var slave_name: [128]u8 = [_]u8{0} ** 128;
@@ -108,7 +101,7 @@ pub const Pty = struct {
             @memcpy(slave_name[0..name_len], name_buf[0..name_len]);
         }
 
-        return Pty{
+        return .{
             .master_fd = master_fd,
             .slave_fd = slave_fd,
             .rows = rows,
@@ -119,16 +112,16 @@ pub const Pty = struct {
     }
 
     /// Spawn a command in this PTY
-    pub fn spawn(self: *Pty, allocator: Allocator, argv: []const []const u8, cwd: ?[]const u8) Error!void {
-        if (argv.len == 0) return Error.ExecFailed;
-        if (argv.len > 63) return Error.ExecFailed;
+    pub fn spawn(self: *Pty, allocator: Allocator, argv: []const []const u8, cwd: ?[]const u8) !void {
+        if (argv.len == 0) return error.ExecFailed;
+        if (argv.len > 63) return error.ExecFailed;
 
         // Prepare null-terminated argv BEFORE fork to avoid allocator issues in child
         var argv_z: [64:null]?[*:0]const u8 = undefined;
         var argv_bufs: [64][:0]const u8 = undefined;
 
         for (argv, 0..) |arg, i| {
-            argv_bufs[i] = allocator.dupeZ(u8, arg) catch return Error.ExecFailed;
+            argv_bufs[i] = allocator.dupeZ(u8, arg) catch return error.ExecFailed;
             argv_z[i] = argv_bufs[i].ptr;
         }
         argv_z[argv.len] = null;
@@ -136,7 +129,7 @@ pub const Pty = struct {
         // Also prepare cwd if specified
         var cwd_z: ?[:0]const u8 = null;
         if (cwd) |dir| {
-            cwd_z = allocator.dupeZ(u8, dir) catch return Error.ExecFailed;
+            cwd_z = allocator.dupeZ(u8, dir) catch return error.ExecFailed;
         }
 
         const pid = posix.fork() catch {
@@ -147,7 +140,7 @@ pub const Pty = struct {
             if (cwd_z) |z| {
                 allocator.free(z);
             }
-            return Error.ForkFailed;
+            return error.ForkFailed;
         };
 
         if (pid == 0) {
@@ -179,7 +172,7 @@ pub const Pty = struct {
     fn setupChild(self: *Pty, argv_z: *const [64:null]?[*:0]const u8, argc: usize, cwd_z: ?[:0]const u8) !void {
         // Create new session — must happen before TIOCSCTTY
         if (c.setsid() < 0) {
-            return Error.SetSidFailed;
+            return error.SetSidFailed;
         }
 
         // Close ALL inherited fds > 2 except slave_fd.
@@ -211,7 +204,7 @@ pub const Pty = struct {
         // of the raw slave_fd ensures proper kernel association.
         switch (posix.errno(c.ioctl(posix.STDIN_FILENO, tiocsctty, @as(c_ulong, 0)))) {
             .SUCCESS => {},
-            else => return Error.IoctlFailed,
+            else => return error.IoctlFailed,
         }
 
         // Make this process group the foreground process group for the terminal.
@@ -240,7 +233,7 @@ pub const Pty = struct {
 
         // Change directory if specified
         if (cwd_z) |dir| {
-            posix.chdir(dir) catch return Error.ChdirFailed;
+            posix.chdir(dir) catch return error.ChdirFailed;
         }
 
         // Build environment with TERM set
@@ -271,7 +264,7 @@ pub const Pty = struct {
         const envp: [*:null]const ?[*:0]const u8 = @ptrCast(&env_buf);
         const err = posix.execvpeZ(argv_z[0].?, @ptrCast(argv_z[0..argc :null]), envp);
         log.err("execvpe failed: {}", .{err});
-        return Error.ExecFailed;
+        return error.ExecFailed;
     }
 
     /// Resize the PTY
@@ -279,7 +272,7 @@ pub const Pty = struct {
         self.rows = rows;
         self.cols = cols;
 
-        var ws = winsize{
+        var ws: winsize = .{
             .ws_row = rows,
             .ws_col = cols,
             .ws_xpixel = 0,
@@ -342,10 +335,14 @@ pub const Pty = struct {
     /// Kill the child process
     pub fn kill(self: *Pty) void {
         if (self.child_pid) |pid| {
-            posix.kill(pid, posix.SIG.TERM) catch {};
+            posix.kill(pid, posix.SIG.TERM) catch |err| {
+                log.warn("Failed to send SIGTERM to {d}: {}", .{ pid, err });
+            };
             // Give it a moment, then force kill
             std.Thread.sleep(100 * std.time.ns_per_ms);
-            posix.kill(pid, posix.SIG.KILL) catch {};
+            posix.kill(pid, posix.SIG.KILL) catch |err| {
+                log.warn("Failed to send SIGKILL to {d}: {}", .{ pid, err });
+            };
             // Use WNOHANG to avoid blocking if already reaped by cleanupDead
             const result = posix.waitpid(pid, std.c.W.NOHANG);
             if (result.pid == 0) {
@@ -424,13 +421,13 @@ test "pty in-band size report reaches child" {
 test "vt in-band size report on enable" {
     const allocator = std.testing.allocator;
 
-    var term = try @import("terminal.zig").Terminal.init(allocator, .{ .cols = 80, .rows = 24 });
+    var term = try Terminal.init(allocator, .{ .cols = 80, .rows = 24 });
     defer term.deinit();
 
     var output = std.array_list.Managed(u8).init(allocator);
     defer output.deinit();
 
-    var handler = @import("vt_handler.zig").Handler.init(&term.inner);
+    var handler = vt_handler.Handler.init(&term.inner);
     handler.setWriteCallback(&output, struct {
         fn write(ctx: ?*anyopaque, data: []const u8) anyerror!void {
             const out: *std.array_list.Managed(u8) = @ptrCast(@alignCast(ctx));
@@ -438,7 +435,7 @@ test "vt in-band size report on enable" {
         }
     }.write);
 
-    var stream = @import("vt_handler.zig").Stream.initAlloc(allocator, handler);
+    var stream = vt_handler.Stream.initAlloc(allocator, handler);
     defer stream.deinit();
 
     try stream.nextSlice("\x1b[?2048h");

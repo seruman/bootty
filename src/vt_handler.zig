@@ -342,9 +342,16 @@ pub const Handler = struct {
 
             .synchronized_output,
             .linefeed,
-            .in_band_size_reports,
             .focus_event,
             => {},
+            .in_band_size_reports => if (enabled) {
+                var buf: [64]u8 = undefined;
+                const report = std.fmt.bufPrint(&buf, "\x1b[48;{};{};0;0t", .{
+                    self.terminal.rows,
+                    self.terminal.cols,
+                }) catch return;
+                try self.write(report);
+            },
 
             .mouse_event_x10 => {
                 if (enabled) {

@@ -384,3 +384,64 @@ test "pty open" {
     defer pty.close();
     try std.testing.expect(pty.master_fd >= 0);
 }
+
+test "pty in-band size report reaches child" {
+    const allocator = std.testing.allocator;
+
+    var pty = try Pty.open(24, 80);
+    defer pty.close();
+
+    try pty.spawn(allocator, &[_][]const u8{"cat"}, null);
+    std.Thread.sleep(50 * std.time.ns_per_ms);
+
+    const report = "\x1b[48;40;120;0;0t";
+    var payload: [report.len + 1]u8 = undefined;
+    @memcpy(payload[0..report.len], report);
+    payload[report.len] = '\n';
+    _ = try pty.write(&payload);
+
+    var output = std.array_list.Managed(u8).init(allocator);
+    defer output.deinit();
+
+    const deadline = std.time.milliTimestamp() + 1500;
+    var buf: [512]u8 = undefined;
+    while (std.time.milliTimestamp() < deadline) {
+        const n = pty.read(&buf) catch |err| {
+            if (err == error.WouldBlock) {
+                std.Thread.sleep(10 * std.time.ns_per_ms);
+                continue;
+            }
+            return err;
+        };
+        if (n == 0) break;
+        try output.appendSlice(buf[0..n]);
+        if (std.mem.indexOf(u8, output.items, report) != null) break;
+    }
+
+    try std.testing.expect(std.mem.indexOf(u8, output.items, report) != null);
+}
+
+test "vt in-band size report on enable" {
+    const allocator = std.testing.allocator;
+
+    var term = try @import("terminal.zig").Terminal.init(allocator, .{ .cols = 80, .rows = 24 });
+    defer term.deinit();
+
+    var output = std.array_list.Managed(u8).init(allocator);
+    defer output.deinit();
+
+    var handler = @import("vt_handler.zig").Handler.init(&term.inner);
+    handler.setWriteCallback(&output, struct {
+        fn write(ctx: ?*anyopaque, data: []const u8) anyerror!void {
+            const out: *std.array_list.Managed(u8) = @ptrCast(@alignCast(ctx));
+            try out.appendSlice(data);
+        }
+    }.write);
+
+    var stream = @import("vt_handler.zig").Stream.initAlloc(allocator, handler);
+    defer stream.deinit();
+
+    try stream.nextSlice("\x1b[?2048h");
+
+    try std.testing.expect(std.mem.indexOf(u8, output.items, "\x1b[48;24;80;0;0t") != null);
+}

@@ -49,7 +49,35 @@ pub fn encodeKey(
     opts: KeyEncodeOptions,
     buf: []u8,
 ) ?[]const u8 {
-    const event = parseKeyString(key_str) orelse return null;
+    const parsed = parseKeyString(key_str) orelse return null;
+
+    // utf8_buf must live on this stack frame because the KeyEvent's
+    // utf8 slice points into it. We rebuild it here so the pointer
+    // is valid when ghostty reads it during encoding.
+    var utf8_buf: [4]u8 = undefined;
+    var utf8: []const u8 = "";
+
+    if (parsed.codepoint != 0) {
+        const len = std.unicode.utf8Encode(parsed.codepoint, &utf8_buf) catch 0;
+        if (len > 0) {
+            utf8 = utf8_buf[0..len];
+            if (parsed.mods.shift and parsed.codepoint >= 'a' and parsed.codepoint <= 'z') {
+                utf8_buf[0] = @intCast(parsed.codepoint - 'a' + 'A');
+            }
+        }
+    }
+
+    const event: KeyEvent = .{
+        .action = .press,
+        .key = parsed.key,
+        .mods = parsed.mods,
+        .consumed_mods = if (parsed.mods.shift and parsed.codepoint >= 'a' and parsed.codepoint <= 'z')
+            .{ .shift = true }
+        else
+            .{},
+        .utf8 = utf8,
+        .unshifted_codepoint = parsed.codepoint,
+    };
 
     var writer: std.Io.Writer = .fixed(buf);
     ghostty.input.encodeKey(&writer, event, opts) catch |err| {
@@ -62,8 +90,16 @@ pub fn encodeKey(
     return encoded;
 }
 
-/// Parse a key string like "Ctrl+Shift+A" or "Up" into a ghostty KeyEvent.
-fn parseKeyString(combo: []const u8) ?KeyEvent {
+/// Intermediate result from parsing a key string — no slices into
+/// stack-local buffers, only value types.
+const ParsedKey = struct {
+    key: Key,
+    mods: KeyMods,
+    codepoint: u21,
+};
+
+/// Parse a key string like "Ctrl+Shift+A" or "Up" into components.
+fn parseKeyString(combo: []const u8) ?ParsedKey {
     var shift = false;
     var ctrl = false;
     var alt = false;
@@ -95,34 +131,11 @@ fn parseKeyString(combo: []const u8) ?KeyEvent {
     }
 
     const key_enum = mapNameToKey(key_part) orelse return null;
-    const mods: KeyMods = .{ .shift = shift, .ctrl = ctrl, .alt = alt };
-
-    // Derive utf8 and unshifted_codepoint for character keys
-    const codepoint = key_enum.codepoint() orelse 0;
-    var utf8_buf: [4]u8 = undefined;
-    var utf8: []const u8 = "";
-
-    if (codepoint != 0) {
-        const len = std.unicode.utf8Encode(codepoint, &utf8_buf) catch 0;
-        if (len > 0) {
-            utf8 = utf8_buf[0..len];
-            if (shift and codepoint >= 'a' and codepoint <= 'z') {
-                // Produce uppercase for shifted letters
-                utf8_buf[0] = @intCast(codepoint - 'a' + 'A');
-            }
-        }
-    }
 
     return .{
-        .action = .press,
         .key = key_enum,
-        .mods = mods,
-        .consumed_mods = if (shift and codepoint >= 'a' and codepoint <= 'z')
-            .{ .shift = true }
-        else
-            .{},
-        .utf8 = utf8,
-        .unshifted_codepoint = codepoint,
+        .mods = .{ .shift = shift, .ctrl = ctrl, .alt = alt },
+        .codepoint = key_enum.codepoint() orelse 0,
     };
 }
 

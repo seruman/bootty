@@ -389,7 +389,9 @@ pub const Daemon = struct {
             guard.session.terminal_mutex.lock();
             var opts = input.KeyEncodeOptions.fromTerminal(&guard.session.terminal.inner);
             guard.session.terminal_mutex.unlock();
-            opts.macos_option_as_alt = .false;
+            // bootty is headless — there's no physical Option key, so when
+            // a client sends Alt+<key> it means Alt, not macOS Option.
+            opts.macos_option_as_alt = .true;
             var buf: [32]u8 = undefined;
 
             for (keys) |key| {

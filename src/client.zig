@@ -89,10 +89,12 @@ pub const Client = struct {
             posix.close(1);
             posix.close(2);
 
-            // Open /dev/null for stdin/stdout/stderr
+            // Open /dev/null for stdin, log file for stdout/stderr
             _ = posix.open("/dev/null", .{ .ACCMODE = .RDONLY }, 0) catch {};
             _ = posix.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0) catch {};
-            _ = posix.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0) catch {};
+            _ = posix.open("/tmp/bootty-debug.log", .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644) catch {
+                _ = posix.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0) catch {};
+            };
 
             // Exec daemon mode using execve with inherited environment
             const argv_arr = [_:null]?[*:0]const u8{
@@ -145,9 +147,9 @@ pub const Client = struct {
         const json = try protocol.serialize(self.allocator, req);
         defer self.allocator.free(json);
 
-        // Send request
-        _ = try posix.write(fd, json);
-        _ = try posix.write(fd, "\n");
+        // Send request (loop to handle partial writes)
+        try writeAll(fd, json);
+        try writeAll(fd, "\n");
 
         // Read response
         var buf: [1024 * 1024]u8 = undefined;
@@ -282,5 +284,13 @@ pub const Client = struct {
 
     pub fn shutdown(self: *Client) !ParsedResponse {
         return self.request(.{ .shutdown = {} });
+    }
+
+    /// Write all bytes to fd, handling partial writes
+    fn writeAll(fd: posix.socket_t, data: []const u8) !void {
+        var written: usize = 0;
+        while (written < data.len) {
+            written += try posix.write(fd, data[written..]);
+        }
     }
 };

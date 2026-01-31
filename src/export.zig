@@ -16,6 +16,7 @@ pub fn exportScreen(
 
     const content = switch (format) {
         .text => try terminal.plainText(),
+        .vt => try terminal.toVt(),
         .html => try terminal.toHtml(),
         .json => try exportJson(allocator, terminal),
     };

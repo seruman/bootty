@@ -15,18 +15,22 @@ const c = switch (builtin.os.tag) {
         @cInclude("util.h");
         @cInclude("termios.h");
         @cInclude("unistd.h");
+        @cInclude("signal.h");
     }),
     else => @cImport({
         @cInclude("sys/ioctl.h");
         @cInclude("pty.h");
         @cInclude("termios.h");
         @cInclude("unistd.h");
+        @cInclude("signal.h");
     }),
 };
 
-// Constants for ioctl - manually define for cross-compilation
-const tiocsctty = if (builtin.os.tag == .macos) 536900705 else c.tiocsctty;
-const tiocswinsz = if (builtin.os.tag == .macos) 2148037735 else c.tiocswinsz;
+// Constants for ioctl
+const tiocsctty = c.TIOCSCTTY;
+const tiocswinsz = c.TIOCSWINSZ;
+const tiocgwinsz = c.TIOCGWINSZ;
+const tiocgpgrp = c.TIOCGPGRP;
 
 pub const winsize = c.winsize;
 
@@ -36,6 +40,8 @@ pub const Pty = struct {
     child_pid: ?posix.pid_t = null,
     rows: u16,
     cols: u16,
+    slave_name: [128]u8 = [_]u8{0} ** 128,
+    slave_name_len: usize = 0,
 
     pub const Error = error{
         OpenPtyFailed,
@@ -59,7 +65,8 @@ pub const Pty = struct {
             .ws_ypixel = 0,
         };
 
-        if (c.openpty(&master_fd, &slave_fd, null, null, @ptrCast(&ws)) < 0) {
+        var name_buf: [128]u8 = undefined;
+        if (c.openpty(&master_fd, &slave_fd, @ptrCast(&name_buf), null, @ptrCast(&ws)) < 0) {
             return Error.OpenPtyFailed;
         }
         errdefer {
@@ -95,11 +102,19 @@ pub const Pty = struct {
             return Error.OpenPtyFailed;
         }
 
+        var slave_name: [128]u8 = [_]u8{0} ** 128;
+        const name_len = std.mem.indexOfScalar(u8, name_buf[0..], 0) orelse name_buf.len;
+        if (name_len > 0) {
+            @memcpy(slave_name[0..name_len], name_buf[0..name_len]);
+        }
+
         return Pty{
             .master_fd = master_fd,
             .slave_fd = slave_fd,
             .rows = rows,
             .cols = cols,
+            .slave_name = slave_name,
+            .slave_name_len = name_len,
         };
     }
 
@@ -124,7 +139,16 @@ pub const Pty = struct {
             cwd_z = allocator.dupeZ(u8, dir) catch return Error.ExecFailed;
         }
 
-        const pid = posix.fork() catch return Error.ForkFailed;
+        const pid = posix.fork() catch {
+            // Clean up allocated strings on fork failure
+            for (0..argv.len) |i| {
+                allocator.free(argv_bufs[i]);
+            }
+            if (cwd_z) |z| {
+                allocator.free(z);
+            }
+            return Error.ForkFailed;
+        };
 
         if (pid == 0) {
             // Child process - no allocator use after this point
@@ -136,7 +160,9 @@ pub const Pty = struct {
         } else {
             // Parent process
             self.child_pid = pid;
-            // Close slave in parent
+
+            // Close slave_fd in parent — matches portable_pty behavior.
+            // The child has its own copy via dup2 to stdin/stdout/stderr.
             posix.close(self.slave_fd);
             self.slave_fd = -1;
 
@@ -151,6 +177,47 @@ pub const Pty = struct {
     }
 
     fn setupChild(self: *Pty, argv_z: *const [64:null]?[*:0]const u8, argc: usize, cwd_z: ?[:0]const u8) !void {
+        // Create new session — must happen before TIOCSCTTY
+        if (c.setsid() < 0) {
+            return Error.SetSidFailed;
+        }
+
+        // Close ALL inherited fds > 2 except slave_fd.
+        // This matches portable_pty's close_random_fds() and prevents
+        // leaked daemon fds (epoll, Zig runtime pipes, etc.) from
+        // interfering with the child's terminal session.
+        // Use C close() since posix.close() panics on EBADF.
+        {
+            var fd: c_int = 3;
+            while (fd < 256) : (fd += 1) {
+                if (fd != self.slave_fd) {
+                    _ = c.close(fd);
+                }
+            }
+        }
+
+        // Dup slave to stdin/stdout/stderr BEFORE TIOCSCTTY
+        try posix.dup2(self.slave_fd, posix.STDIN_FILENO);
+        try posix.dup2(self.slave_fd, posix.STDOUT_FILENO);
+        try posix.dup2(self.slave_fd, posix.STDERR_FILENO);
+
+        if (self.slave_fd > 2) {
+            posix.close(self.slave_fd);
+        }
+
+        // Set controlling terminal on fd 0 (stdin) AFTER dup2.
+        // This matches portable_pty which uses TIOCSCTTY(0) after
+        // redirecting stdin to the slave fd. Using stdin (fd 0) instead
+        // of the raw slave_fd ensures proper kernel association.
+        switch (posix.errno(c.ioctl(posix.STDIN_FILENO, tiocsctty, @as(c_ulong, 0)))) {
+            .SUCCESS => {},
+            else => return Error.IoctlFailed,
+        }
+
+        // Make this process group the foreground process group for the terminal.
+        // This improves SIGWINCH delivery semantics for some applications.
+        _ = c.tcsetpgrp(posix.STDIN_FILENO, c.getpid());
+
         // Reset signal handlers to default
         var sa: posix.Sigaction = .{
             .handler = .{ .handler = posix.SIG.DFL },
@@ -163,35 +230,13 @@ pub const Pty = struct {
         posix.sigaction(posix.SIG.TERM, &sa, null);
         posix.sigaction(posix.SIG.CHLD, &sa, null);
         posix.sigaction(posix.SIG.PIPE, &sa, null);
+        posix.sigaction(posix.SIG.WINCH, &sa, null);
+        posix.sigaction(posix.SIG.ALRM, &sa, null);
 
-        // Create new session
-        if (c.setsid() < 0) {
-            return Error.SetSidFailed;
-        }
-
-        // Set controlling terminal
-        switch (posix.errno(c.ioctl(self.slave_fd, tiocsctty, @as(c_ulong, 0)))) {
-            .SUCCESS => {},
-            else => return Error.IoctlFailed,
-        }
-
-        // On macOS, need to clear CLOEXEC on slave before dup2
-        if (builtin.os.tag == .macos) {
-            const fd_flags = try posix.fcntl(self.slave_fd, posix.F.GETFD, 0);
-            if (fd_flags & posix.FD_CLOEXEC != 0) {
-                _ = try posix.fcntl(self.slave_fd, posix.F.SETFD, fd_flags & ~@as(u32, posix.FD_CLOEXEC));
-            }
-        }
-
-        // Dup slave to stdin/stdout/stderr
-        try posix.dup2(self.slave_fd, posix.STDIN_FILENO);
-        try posix.dup2(self.slave_fd, posix.STDOUT_FILENO);
-        try posix.dup2(self.slave_fd, posix.STDERR_FILENO);
-
-        if (self.slave_fd > 2) {
-            posix.close(self.slave_fd);
-        }
-        posix.close(self.master_fd);
+        // Unblock all signals
+        var empty_cset: c.sigset_t = undefined;
+        _ = c.sigemptyset(&empty_cset);
+        _ = c.sigprocmask(c.SIG_SETMASK, &empty_cset, null);
 
         // Change directory if specified
         if (cwd_z) |dir| {
@@ -214,14 +259,18 @@ pub const Pty = struct {
             }
         }
 
-        // Add TERM=xterm-ghostty (matches ghostty terminal)
-        env_buf[env_count] = "TERM=xterm-ghostty";
+        // Add TERM=xterm-256color (widely supported, matches prise)
+        env_buf[env_count] = "TERM=xterm-256color";
+        env_count += 1;
+        // Add COLORTERM=truecolor for true color support
+        env_buf[env_count] = "COLORTERM=truecolor";
         env_count += 1;
         env_buf[env_count] = null;
 
-        // Execute with modified environment
-        const err = posix.execveZ(argv_z[0].?, @ptrCast(argv_z[0..argc :null]), @ptrCast(&env_buf));
-        log.err("execve failed: {}", .{err});
+        // Execute with modified environment (execvpeZ searches PATH)
+        const envp: [*:null]const ?[*:0]const u8 = @ptrCast(&env_buf);
+        const err = posix.execvpeZ(argv_z[0].?, @ptrCast(argv_z[0..argc :null]), envp);
+        log.err("execvpe failed: {}", .{err});
         return Error.ExecFailed;
     }
 
@@ -237,17 +286,38 @@ pub const Pty = struct {
             .ws_ypixel = 0,
         };
 
-        if (c.ioctl(self.master_fd, tiocswinsz, @intFromPtr(&ws)) < 0) {
-            return error.IoctlFailed;
+        // Resize master PTY.
+        const ret = c.ioctl(self.master_fd, tiocswinsz, @as(?*anyopaque, @ptrCast(&ws)));
+        if (ret < 0) return error.IoctlFailed;
+
+        var master_pgrp: c_int = 0;
+        if (c.ioctl(self.master_fd, tiocgpgrp, @as(?*anyopaque, @ptrCast(&master_pgrp))) != 0) {
+            master_pgrp = 0;
+        }
+
+        // Resize slave PTY so applications reading from stdin see the new size.
+        if (self.slave_name_len > 0) {
+            var name_z: [129]u8 = [_]u8{0} ** 129;
+            @memcpy(name_z[0..self.slave_name_len], self.slave_name[0..self.slave_name_len]);
+            name_z[self.slave_name_len] = 0;
+            const slave_fd = posix.openZ(name_z[0..self.slave_name_len :0], .{ .ACCMODE = .RDWR }, 0) catch null;
+            if (slave_fd) |fd| {
+                _ = c.ioctl(fd, tiocswinsz, @as(?*anyopaque, @ptrCast(&ws)));
+                posix.close(fd);
+            }
+        }
+
+        if (master_pgrp > 0) {
+            _ = c.kill(-master_pgrp, c.SIGWINCH);
+        } else if (self.child_pid) |pid| {
+            _ = c.kill(-pid, c.SIGWINCH);
+            _ = c.kill(pid, c.SIGWINCH);
         }
     }
 
     /// Read from PTY master
     pub fn read(self: *Pty, buf: []u8) !usize {
-        return posix.read(self.master_fd, buf) catch |err| switch (err) {
-            error.WouldBlock => return 0,
-            else => return err,
-        };
+        return posix.read(self.master_fd, buf);
     }
 
     /// Write to PTY master
@@ -276,7 +346,13 @@ pub const Pty = struct {
             // Give it a moment, then force kill
             std.Thread.sleep(100 * std.time.ns_per_ms);
             posix.kill(pid, posix.SIG.KILL) catch {};
-            _ = posix.waitpid(pid, 0);
+            // Use WNOHANG to avoid blocking if already reaped by cleanupDead
+            const result = posix.waitpid(pid, std.c.W.NOHANG);
+            if (result.pid == 0) {
+                // Not yet exited, wait briefly
+                std.Thread.sleep(50 * std.time.ns_per_ms);
+                _ = posix.waitpid(pid, std.c.W.NOHANG);
+            }
             self.child_pid = null;
         }
     }

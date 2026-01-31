@@ -1,9 +1,10 @@
 //! VT Handler with terminal query response support.
-//! Wraps ghostty-vt's readonly stream to intercept device queries
-//! and send responses back to the PTY.
+//! Based on prise's vt_handler for comprehensive query handling.
 
 const std = @import("std");
 const ghostty_vt = @import("ghostty-vt");
+
+const modes = ghostty_vt.modes;
 
 /// Write callback function type for sending responses back to PTY.
 pub const WriteFn = *const fn (ctx: ?*anyopaque, data: []const u8) anyerror!void;
@@ -45,29 +46,15 @@ pub const Handler = struct {
         value: ghostty_vt.StreamAction.Value(action),
     ) !void {
         switch (action) {
-            .device_attributes => {
-                switch (value) {
-                    .primary => try self.write("\x1b[?1;2c"), // VT102 + advanced video
-                    .secondary => try self.write("\x1b[>0;0;0c"), // Generic terminal
-                    .tertiary => {},
-                }
-            },
-            .device_status => {
-                switch (value.request) {
-                    .operating_status => try self.write("\x1b[0n"),
-                    .cursor_position => {
-                        const cursor = self.terminal.screens.active.cursor;
-                        var buf: [32]u8 = undefined;
-                        const resp = std.fmt.bufPrint(&buf, "\x1b[{};{}R", .{
-                            cursor.y + 1,
-                            cursor.x + 1,
-                        }) catch return;
-                        try self.write(resp);
-                    },
-                    else => {},
-                }
-            },
-            // Delegate all other actions to readonly handler behavior
+            // Query responses
+            .device_attributes => try self.handleDeviceAttributes(value),
+            .device_status => try self.handleDeviceStatus(value),
+            .kitty_keyboard_query => try self.handleKittyKeyboardQuery(),
+            .xtversion => try self.write("\x1bP>|bootty(0.1.0)\x1b\\"),
+            .request_mode => try self.requestMode(value.mode),
+            .request_mode_unknown => try self.requestModeUnknown(value.mode, value.ansi),
+
+            // Terminal state modifications
             .print => try self.terminal.print(value.cp),
             .print_repeat => try self.terminal.printRepeat(value),
             .backspace => self.terminal.backspace(),
@@ -195,14 +182,34 @@ pub const Handler = struct {
             .end_of_input => self.terminal.markSemanticPrompt(.command),
             .end_of_command => self.terminal.screens.active.cursor.page_row.semantic_prompt = .input,
             .mouse_shape => self.terminal.mouse_shape = value,
-            // Ignore actions that don't modify terminal state and aren't queries we handle
+
+            .dcs_hook,
+            .dcs_put,
+            .dcs_unhook,
+
+            // Ignored actions
             .bell,
             .enquiry,
-            .request_mode,
-            .request_mode_unknown,
-            .size_report,
-            .xtversion,
-            .kitty_keyboard_query,
+            => {},
+            .size_report => {
+                const rows: u16 = @intCast(self.terminal.rows);
+                const cols: u16 = @intCast(self.terminal.cols);
+
+                switch (value) {
+                    .csi_18_t => {
+                        var buf: [64]u8 = undefined;
+                        const msg = try std.fmt.bufPrint(&buf, "\x1b[8;{};{}t", .{ rows, cols });
+                        try self.write(msg);
+                    },
+                    .csi_14_t => {
+                        try self.write("\x1b[4;0;0t");
+                    },
+                    .csi_16_t => {
+                        try self.write("\x1b[6;0;0t");
+                    },
+                    .csi_21_t => {},
+                }
+            },
             .window_title,
             .report_pwd,
             .show_desktop_notification,
@@ -210,9 +217,6 @@ pub const Handler = struct {
             .clipboard_contents,
             .title_push,
             .title_pop,
-            .dcs_hook,
-            .dcs_put,
-            .dcs_unhook,
             .apc_start,
             .apc_end,
             .apc_put,
@@ -222,7 +226,89 @@ pub const Handler = struct {
         }
     }
 
-    fn setMode(self: *Handler, mode: ghostty_vt.Mode, enabled: bool) !void {
+    fn handleDeviceAttributes(self: *Handler, value: anytype) !void {
+        switch (value) {
+            .primary => try self.write("\x1b[?1;2c"),
+            .secondary => try self.write("\x1b[>0;0;0c"),
+            .tertiary => {},
+        }
+    }
+
+    fn handleDeviceStatus(self: *Handler, value: anytype) !void {
+        switch (value.request) {
+            .operating_status => try self.write("\x1b[0n"),
+            .cursor_position => {
+                const cursor = self.terminal.screens.active.cursor;
+                var buf: [32]u8 = undefined;
+                const resp = std.fmt.bufPrint(&buf, "\x1b[{};{}R", .{
+                    cursor.y + 1,
+                    cursor.x + 1,
+                }) catch return;
+                try self.write(resp);
+            },
+            .color_scheme => {
+                // Report dark mode (1=dark, 2=light)
+                try self.write("\x1b[?997;1n");
+            },
+        }
+    }
+
+    fn handleKittyKeyboardQuery(self: *Handler) !void {
+        const flags = self.terminal.screens.active.kitty_keyboard.current();
+        var buf: [32]u8 = undefined;
+        const resp = std.fmt.bufPrint(&buf, "\x1b[?{}u", .{flags.int()}) catch return;
+        try self.write(resp);
+    }
+
+    fn requestMode(self: *Handler, mode: modes.Mode) !void {
+        const tag: modes.ModeTag = @bitCast(@intFromEnum(mode));
+
+        const code: u8 = switch (mode) {
+            .cursor_keys,
+            .cursor_visible,
+            .keypad_keys,
+            .origin,
+            .enable_left_and_right_margin,
+            .alt_screen_legacy,
+            .alt_screen,
+            .alt_screen_save_cursor_clear_enter,
+            .save_cursor,
+            .@"132_column",
+            .reverse_colors,
+            .grapheme_cluster,
+            .synchronized_output,
+            .in_band_size_reports,
+            .mouse_event_x10,
+            .mouse_event_normal,
+            .mouse_event_button,
+            .mouse_event_any,
+            .mouse_format_utf8,
+            .mouse_format_sgr,
+            .mouse_format_urxvt,
+            .mouse_format_sgr_pixels,
+            => if (self.terminal.modes.get(mode)) 1 else 2,
+            else => 0,
+        };
+
+        var buf: [32]u8 = undefined;
+        const resp = std.fmt.bufPrint(&buf, "\x1B[{s}{};{}$y", .{
+            if (tag.ansi) "" else "?",
+            tag.value,
+            code,
+        }) catch return;
+        try self.write(resp);
+    }
+
+    fn requestModeUnknown(self: *Handler, mode_raw: u16, ansi: bool) !void {
+        var buf: [32]u8 = undefined;
+        const resp = std.fmt.bufPrint(&buf, "\x1B[{s}{};0$y", .{
+            if (ansi) "" else "?",
+            mode_raw,
+        }) catch return;
+        try self.write(resp);
+    }
+
+    fn setMode(self: *Handler, mode: modes.Mode, enabled: bool) !void {
         self.terminal.modes.set(mode, enabled);
 
         switch (mode) {

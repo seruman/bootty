@@ -65,9 +65,43 @@ pub const Terminal = struct {
         self.rows = rows;
     }
 
-    /// Get plain text content of the screen
-    pub fn plainText(self: *Terminal) ![]const u8 {
-        return try self.inner.plainString(self.allocator);
+    /// Get plain text content of the screen using ghostty's formatter
+    pub fn plainText(self: *Terminal) ![]u8 {
+        const formatter: ghostty_vt.formatter.TerminalFormatter = .init(&self.inner, .{
+            .emit = .plain,
+            .palette = &self.inner.colors.palette.current,
+        });
+
+        var output = std.array_list.Managed(u8).init(self.allocator);
+        errdefer output.deinit();
+
+        try output.writer().print("{f}", .{formatter});
+
+        return output.toOwnedSlice();
+    }
+
+    /// Get VT/ANSI escape sequence output (preserves colors)
+    pub fn toVt(self: *Terminal) ![]u8 {
+        const formatter: ghostty_vt.formatter.TerminalFormatter = .{
+            .terminal = &self.inner,
+            .opts = .{
+                .emit = .vt,
+                .palette = &self.inner.colors.palette.current,
+            },
+            .content = .{ .selection = null },
+            // Don't emit palette (OSC 4) or mode changes - they corrupt the host terminal
+            .extra = .none,
+            .pin_map = null,
+        };
+
+        var output = std.array_list.Managed(u8).init(self.allocator);
+        errdefer output.deinit();
+
+        try output.writer().print("{f}", .{formatter});
+        // Reset SGR so colors don't bleed into the host terminal
+        try output.appendSlice("\x1b[0m");
+
+        return output.toOwnedSlice();
     }
 
     /// Get cursor position (0-indexed)

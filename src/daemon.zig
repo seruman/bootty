@@ -296,7 +296,9 @@ pub const Daemon = struct {
         }
 
         if (params.keys) |keys| {
+            guard.session.terminal_mutex.lock();
             const app_cursor = guard.session.terminal.applicationCursorMode();
+            guard.session.terminal_mutex.unlock();
             var buf: [32]u8 = undefined;
 
             for (keys) |key| {
@@ -343,15 +345,17 @@ pub const Daemon = struct {
     }
 
     fn handleScreenshot(self: *Daemon, id: []const u8, params: protocol.ScreenshotParams) protocol.Response {
-        // Drain PTY output first (drainPty handles its own guard)
-        self.sessions.drainPty(params.session) catch {
-            return errorResponse(id, .session_not_found, "Session not found");
-        };
+        // Brief sleep to let the background readThread process in-flight PTY data
+        std.Thread.sleep(50 * std.time.ns_per_ms);
 
         var guard = self.sessions.resolve(params.session) catch {
             return errorResponse(id, .session_not_found, "Session not found");
         };
         defer guard.deinit();
+
+        // Lock terminal mutex to prevent race with read thread
+        guard.session.terminal_mutex.lock();
+        defer guard.session.terminal_mutex.unlock();
 
         const screenshot = screen_export.exportScreen(
             self.allocator,
@@ -374,13 +378,31 @@ pub const Daemon = struct {
         };
         defer guard.deinit();
 
+        std.log.info("handleResize: cols={} rows={}", .{ params.cols, params.rows });
+
+        // Resize terminal emulator first (prepare the canvas), then PTY
+        // (trigger SIGWINCH so the child redraws into the correctly-sized emulator)
+        guard.session.terminal_mutex.lock();
         guard.session.terminal.resize(params.cols, params.rows) catch {
+            guard.session.terminal_mutex.unlock();
             return errorResponse(id, .internal, "Failed to resize terminal");
         };
+        std.log.info("handleResize: terminal resized to {}x{}", .{ guard.session.terminal.cols, guard.session.terminal.rows });
+        const in_band_size = guard.session.terminal.inner.modes.get(.in_band_size_reports);
+        guard.session.terminal_mutex.unlock();
 
         guard.session.pty.resize(params.rows, params.cols) catch {
             return errorResponse(id, .internal, "Failed to resize PTY");
         };
+        std.log.info("handleResize: PTY resized, readThread running={}", .{guard.session.running.load(.seq_cst)});
+
+        if (in_band_size) {
+            var buf: [64]u8 = undefined;
+            const report = std.fmt.bufPrint(&buf, "\x1b[48;{};{};0;0t", .{ params.rows, params.cols }) catch null;
+            if (report) |msg| {
+                _ = guard.session.pty.write(msg) catch {};
+            }
+        }
 
         return .{
             .id = id,
@@ -395,17 +417,16 @@ pub const Daemon = struct {
         const deadline = start_time + @as(i64, @intCast(timeout_ms));
 
         while (std.time.milliTimestamp() < deadline) {
-            // Drain PTY (drainPty handles its own guard)
-            self.sessions.drainPty(params.session) catch {
-                return errorResponse(id, .session_not_found, "Session not found");
-            };
-
             // Scoped block to release guard before sleeping
             {
                 var guard = self.sessions.resolve(params.session) catch {
                     return errorResponse(id, .session_not_found, "Session not found");
                 };
                 defer guard.deinit();
+
+                // Lock terminal mutex to prevent race with read thread
+                guard.session.terminal_mutex.lock();
+                defer guard.session.terminal_mutex.unlock();
 
                 const text = guard.session.terminal.plainText() catch {
                     return errorResponse(id, .internal, "Failed to get terminal text");
@@ -466,8 +487,10 @@ pub const Daemon = struct {
         defer guard.deinit();
 
         // Get terminal size and scroll at center
+        guard.session.terminal_mutex.lock();
         const cols = guard.session.terminal.cols;
         const rows = guard.session.terminal.rows;
+        guard.session.terminal_mutex.unlock();
         const center_col: u16 = cols / 2;
         const center_row: u16 = rows / 2;
 

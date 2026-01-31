@@ -22,6 +22,31 @@ pub const Session = struct {
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
     terminal_mutex: std.Thread.Mutex = .{},
 
+    // Persistent VT parser state (survives across reads so split escape
+    // sequences are handled correctly)
+    vt_stream: ?vt_handler.Stream = null,
+    write_ctx: ?WriteCtx = null,
+
+    pub const WriteCtx = struct {
+        pty: *Pty,
+
+        fn writeToPty(ctx: ?*anyopaque, data: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = self.pty.write(data) catch |err| {
+                std.log.err("PTY write error: {}", .{err});
+            };
+        }
+    };
+
+    /// Initialize the persistent VT stream. Must be called after the
+    /// Session struct fields (terminal, pty) are fully set up.
+    pub fn initStream(self: *Session) void {
+        self.write_ctx = WriteCtx{ .pty = &self.pty };
+        var handler = vt_handler.Handler.init(&self.terminal.inner);
+        handler.setWriteCallback(&self.write_ctx.?, WriteCtx.writeToPty);
+        self.vt_stream = vt_handler.Stream.initAlloc(self.allocator, handler);
+    }
+
     pub fn deinit(self: *Session) void {
         // Stop the read thread
         self.running.store(false, .seq_cst);
@@ -29,6 +54,7 @@ pub const Session = struct {
             thread.join();
         }
 
+        if (self.vt_stream) |*s| s.deinit();
         self.terminal.deinit();
         self.pty.close();
         if (self.name) |n| self.allocator.free(n);
@@ -41,36 +67,47 @@ pub const Session = struct {
     }
 
     /// Background thread that reads from PTY and processes VT sequences.
-    /// Responds to terminal queries (DA1, DSR, etc.) immediately.
+    /// Uses the persistent vt_stream so parse state survives across reads
+    /// (split escape sequences are handled correctly).
     fn readThread(self: *Session) void {
+        std.log.info("readThread started for session", .{});
+
         var buffer: [4096]u8 = undefined;
-
-        // Set up write callback to respond to queries
-        const WriteCtx = struct {
-            pty: *Pty,
-
-            fn writeToPty(ctx: ?*anyopaque, data: []const u8) anyerror!void {
-                const ctx_self: *@This() = @ptrCast(@alignCast(ctx));
-                _ = ctx_self.pty.write(data) catch {};
-            }
-        };
-        var write_ctx = WriteCtx{ .pty = &self.pty };
 
         var poll_fds = [_]std.posix.pollfd{
             .{ .fd = self.pty.master_fd, .events = std.posix.POLL.IN, .revents = 0 },
         };
 
+        var poll_count: u64 = 0;
         while (self.running.load(.seq_cst)) {
             // Poll for data (100ms timeout)
-            const poll_result = std.posix.poll(&poll_fds, 100) catch break;
+            const poll_result = std.posix.poll(&poll_fds, 100) catch |err| {
+                std.log.err("readThread poll error: {} — RESTARTING poll", .{err});
+                continue;
+            };
+
+            poll_count += 1;
 
             if (poll_result == 0) {
-                // Timeout, continue polling
+                // Timeout — log heartbeat every ~5s (50 timeouts × 100ms)
+                if (poll_count % 50 == 0) {
+                    std.log.info("readThread heartbeat: alive, poll_count={}, fd={}", .{ poll_count, poll_fds[0].fd });
+                }
                 continue;
+            }
+
+            // Check for POLLERR/POLLNVAL (fatal errors)
+            if (poll_fds[0].revents & std.posix.POLL.ERR != 0 or
+                poll_fds[0].revents & std.posix.POLL.NVAL != 0)
+            {
+                std.log.info("readThread exiting: poll returned ERR/NVAL (revents=0x{x})", .{poll_fds[0].revents});
+                self.running.store(false, .seq_cst);
+                break;
             }
 
             // Check for POLLHUP (process closed)
             if (poll_fds[0].revents & std.posix.POLL.HUP != 0) {
+                std.log.info("readThread exiting: POLLHUP (child process closed)", .{});
                 self.running.store(false, .seq_cst);
                 break;
             }
@@ -80,36 +117,40 @@ pub const Session = struct {
                 continue;
             }
 
-            // Drain PTY buffer
+            // Drain PTY buffer — single reader, persistent stream
             while (true) {
                 const n = self.pty.read(&buffer) catch |err| {
                     if (err == error.WouldBlock) break;
+                    std.log.err("readThread read error: {}", .{err});
                     self.running.store(false, .seq_cst);
                     break;
                 };
                 if (n == 0) {
+                    std.log.info("readThread exiting: read returned 0 (EOF)", .{});
                     self.running.store(false, .seq_cst);
                     break;
                 }
 
-                // Create fresh handler+stream per chunk (like terminal.feed())
-                // Use explicit block scope so defers run after each chunk
+                std.log.info("PTY read {} bytes", .{n});
+
+                // Feed data through the persistent stream under lock
                 {
                     self.terminal_mutex.lock();
                     defer self.terminal_mutex.unlock();
 
-                    var handler = vt_handler.Handler.init(&self.terminal.inner);
-                    handler.setWriteCallback(&write_ctx, WriteCtx.writeToPty);
-
-                    var stream = vt_handler.Stream.initAlloc(self.allocator, handler);
-                    defer stream.deinit();
-
-                    stream.nextSlice(buffer[0..n]) catch |err| {
+                    self.vt_stream.?.nextSlice(buffer[0..n]) catch |err| {
                         std.log.err("VT parse error: {}", .{err});
                     };
                 }
+
+                std.log.debug("PTY processed, cursor at: ({},{})", .{
+                    self.terminal.inner.screens.active.cursor.y,
+                    self.terminal.inner.screens.active.cursor.x,
+                });
             }
         }
+
+        std.log.info("readThread exiting: running flag cleared", .{});
     }
 };
 
@@ -196,6 +237,7 @@ pub const SessionManager = struct {
     names: std.StringHashMap(SessionId),
     allocator: Allocator,
     mutex: std.Thread.Mutex = .{},
+    last_session: ?SessionId = null,
 
     const MAX_SESSIONS = 100;
 
@@ -204,6 +246,7 @@ pub const SessionManager = struct {
             .sessions = std.AutoHashMap(SessionId, *Session).init(allocator),
             .names = std.StringHashMap(SessionId).init(allocator),
             .allocator = allocator,
+            .last_session = null,
         };
     }
 
@@ -280,7 +323,10 @@ pub const SessionManager = struct {
             try self.names.put(try self.allocator.dupe(u8, n), id);
         }
 
-        // Start background reader thread to handle terminal queries
+        self.last_session = id;
+
+        // Initialize persistent VT stream, then start reader thread
+        session.initStream();
         try session.startReader();
 
         return id;
@@ -304,6 +350,12 @@ pub const SessionManager = struct {
             }
             return error.SessionNotFound;
         } else blk: {
+            // Use last active session if available
+            if (self.last_session) |last_id| {
+                if (self.sessions.contains(last_id)) {
+                    break :blk last_id;
+                }
+            }
             // No identifier - try "default" name
             if (self.names.get("default")) |uuid| {
                 break :blk uuid;
@@ -335,13 +387,25 @@ pub const SessionManager = struct {
         const session = try self.resolveUnlocked(identifier);
         const id = session.id;
 
-        // Remove from names map
+        // Remove from names map and free the duplicated key
         if (session.name) |n| {
-            _ = self.names.remove(n);
+            if (self.names.fetchRemove(n)) |kv| {
+                self.allocator.free(kv.key);
+            }
         }
 
         // Remove from sessions
         _ = self.sessions.remove(id);
+
+        if (self.last_session) |last_id| {
+            if (last_id.eql(id)) {
+                self.last_session = null;
+                var it = self.sessions.keyIterator();
+                if (it.next()) |key| {
+                    self.last_session = key.*;
+                }
+            }
+        }
 
         // Cleanup
         session.deinit();
@@ -358,6 +422,11 @@ pub const SessionManager = struct {
             }
             return error.SessionNotFound;
         } else blk: {
+            if (self.last_session) |last_id| {
+                if (self.sessions.contains(last_id)) {
+                    break :blk last_id;
+                }
+            }
             if (self.names.get("default")) |uuid| {
                 break :blk uuid;
             }
@@ -415,33 +484,33 @@ pub const SessionManager = struct {
         for (dead.items) |id| {
             if (self.sessions.get(id)) |session| {
                 if (session.name) |n| {
-                    _ = self.names.remove(n);
+                    if (self.names.fetchRemove(n)) |kv| {
+                        self.allocator.free(kv.key);
+                    }
                 }
                 session.deinit();
                 self.allocator.destroy(session);
             }
             _ = self.sessions.remove(id);
         }
-    }
 
-    /// Wait for PTY output to settle before capturing terminal state.
-    /// The background reader thread handles actual reading and query responses.
-    pub fn drainPty(self: *SessionManager, identifier: ?[]const u8) !void {
-        var guard = try self.resolve(identifier);
-        defer guard.deinit();
-
-        // Wait briefly for the background reader to process pending output
-        var fds = [_]std.posix.pollfd{.{
-            .fd = guard.session.pty.master_fd,
-            .events = std.posix.POLL.IN,
-            .revents = 0,
-        }};
-
-        // Wait up to 50ms for data to arrive, then let the reader process it
-        _ = std.posix.poll(&fds, 50) catch {};
-
-        // Give the reader thread a moment to process any pending data
-        std.Thread.sleep(10 * std.time.ns_per_ms);
+        if (self.last_session) |last_id| {
+            var found = false;
+            var last_it = self.sessions.keyIterator();
+            while (last_it.next()) |key| {
+                if (key.*.eql(last_id)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                self.last_session = null;
+                var first_it = self.sessions.keyIterator();
+                if (first_it.next()) |key| {
+                    self.last_session = key.*;
+                }
+            }
+        }
     }
 };
 

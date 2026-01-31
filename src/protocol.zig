@@ -67,6 +67,7 @@ pub const ScreenshotParams = struct {
 
 pub const ScreenshotFormat = enum {
     text,
+    vt,
     html,
     json,
 };

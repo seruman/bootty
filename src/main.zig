@@ -211,6 +211,8 @@ fn handleScreenshot(client: *Client, args: []const []const u8) !Client.ParsedRes
                 format = .json;
             } else if (std.mem.eql(u8, fmt, "text")) {
                 format = .text;
+            } else if (std.mem.eql(u8, fmt, "vt")) {
+                format = .vt;
             } else {
                 std.debug.print("Unknown format: {s}\n", .{fmt});
                 return error.InvalidArgument;
@@ -402,7 +404,7 @@ fn printResponse(allocator: Allocator, response: protocol.Response) !void {
                 try stdout.print("Session created: {s}\n", .{sc.session_id});
             },
             .screenshot => |ss| {
-                try stdout.print("{s}", .{ss.content});
+                try stdout.writeAll(ss.content);
             },
             .sessions => |sessions| {
                 if (sessions.len == 0) {
@@ -463,7 +465,7 @@ fn printUsage() !void {
         \\
         \\  screenshot               Capture terminal screen
         \\    --session, -s <id>     Target session
-        \\    --format, -f <fmt>     Output format: text, html, json (default: text)
+        \\    --format, -f <fmt>     Output format: text, vt, html, json (default: text)
         \\
         \\  wait <pattern>           Wait for text to appear
         \\    --session, -s <id>     Target session

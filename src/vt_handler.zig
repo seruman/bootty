@@ -408,15 +408,13 @@ test "handler responds to DA1 query" {
     var response_len: usize = 0;
 
     const TestCtx = struct {
-        const Self = @This();
-
         buf: *[64]u8,
         len: *usize,
 
         fn writeFn(ctx_ptr: ?*anyopaque, data: []const u8) !void {
-            const self: *Self = @ptrCast(@alignCast(ctx_ptr));
-            @memcpy(self.buf[self.len.*..][0..data.len], data);
-            self.len.* += data.len;
+            const ctx: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            @memcpy(ctx.buf[ctx.len.*..][0..data.len], data);
+            ctx.len.* += data.len;
         }
     };
 
@@ -447,15 +445,13 @@ test "handler responds to cursor position query" {
     var response_len: usize = 0;
 
     const TestCtx = struct {
-        const Self = @This();
-
         buf: *[64]u8,
         len: *usize,
 
         fn writeFn(ctx_ptr: ?*anyopaque, data: []const u8) !void {
-            const self: *Self = @ptrCast(@alignCast(ctx_ptr));
-            @memcpy(self.buf[self.len.*..][0..data.len], data);
-            self.len.* += data.len;
+            const ctx: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            @memcpy(ctx.buf[ctx.len.*..][0..data.len], data);
+            ctx.len.* += data.len;
         }
     };
 

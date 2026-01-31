@@ -231,28 +231,6 @@ pub fn freeResponse(allocator: Allocator, response: *Response) void {
     }
 }
 
-// Response builders
-pub fn successResponse(allocator: Allocator, id: []const u8, result: Result) !Response {
-    return .{
-        .id = try allocator.dupe(u8, id),
-        .success = true,
-        .result = result,
-        .@"error" = null,
-    };
-}
-
-pub fn errorResponse(allocator: Allocator, id: []const u8, code: ErrorCode, message: []const u8) !Response {
-    return .{
-        .id = try allocator.dupe(u8, id),
-        .success = false,
-        .result = null,
-        .@"error" = .{
-            .code = code,
-            .message = try allocator.dupe(u8, message),
-        },
-    };
-}
-
 test "serialize request" {
     const allocator = std.testing.allocator;
     const req = Request{

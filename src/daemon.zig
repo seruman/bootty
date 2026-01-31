@@ -4,7 +4,9 @@
 const std = @import("std");
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
-const SessionManager = @import("session.zig").SessionManager;
+const session_mod = @import("session.zig");
+const SessionManager = session_mod.SessionManager;
+const Session = session_mod.Session;
 const protocol = @import("protocol.zig");
 const screen_export = @import("export.zig");
 const input = @import("input.zig");
@@ -18,7 +20,7 @@ pub const Daemon = struct {
     socket_path: []const u8,
     pid_path: []const u8,
     server_fd: ?posix.socket_t = null,
-    running: bool = false,
+    running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     last_activity: i64 = 0,
 
     const idle_timeout_secs = 300; // 5 minutes
@@ -69,7 +71,7 @@ pub const Daemon = struct {
         try posix.listen(fd, 10);
 
         self.server_fd = fd;
-        self.running = true;
+        self.running.store(true, .seq_cst);
 
         // Write PID file
         try self.writePidFile();
@@ -86,9 +88,9 @@ pub const Daemon = struct {
         const nonblock: u32 = @bitCast(posix.O{ .NONBLOCK = true });
         _ = try posix.fcntl(fd, posix.F.SETFL, flags | @as(usize, nonblock));
 
-        while (self.running) {
+        while (self.running.load(.seq_cst)) {
             // Check idle timeout
-            if (self.sessions.sessions.count() == 0) {
+            if (self.sessions.count() == 0) {
                 const now = std.time.timestamp();
                 if (now - self.last_activity > idle_timeout_secs) {
                     std.log.info("Idle timeout, shutting down", .{});
@@ -97,9 +99,9 @@ pub const Daemon = struct {
             }
 
             // Clean up dead sessions (log when sessions are cleaned)
-            const count_before = self.sessions.sessions.count();
+            const count_before = self.sessions.count();
             self.sessions.cleanupDead();
-            const count_after = self.sessions.sessions.count();
+            const count_after = self.sessions.count();
             if (count_before != count_after) {
                 std.log.info("Cleaned up {} dead sessions", .{count_before - count_after});
             }
@@ -380,7 +382,7 @@ pub const Daemon = struct {
             };
             defer encoded.deinit(self.allocator);
 
-            _ = guard.session.pty.write(encoded.text) catch {
+            guard.session.pty.write(encoded.text) catch {
                 return errorResponse(id, .internal, "Failed to write to PTY");
             };
         }
@@ -396,7 +398,7 @@ pub const Daemon = struct {
 
             for (keys) |key| {
                 if (input.encodeKey(key, opts, &buf)) |seq| {
-                    _ = guard.session.pty.write(seq) catch {
+                    guard.session.pty.write(seq) catch {
                         return errorResponse(id, .internal, "Failed to write to PTY");
                     };
                 }
@@ -419,7 +421,7 @@ pub const Daemon = struct {
                 .{};
 
             if (input.encodeMouse(button, mouse.row, mouse.col, true, mods, .sgr, &buf)) |seq| {
-                _ = guard.session.pty.write(seq) catch {
+                guard.session.pty.write(seq) catch {
                     return errorResponse(id, .internal, "Failed to write to PTY");
                 };
             }
@@ -481,26 +483,13 @@ pub const Daemon = struct {
         // Resize terminal emulator first (prepare the canvas), then PTY
         // (trigger SIGWINCH so the child redraws into the correctly-sized emulator)
         std.log.info("handleResize: cols={} rows={}", .{ cols, rows });
-        guard.session.terminal_mutex.lock();
-        if (cols == guard.session.terminal.cols and rows == guard.session.terminal.rows) {
-            guard.session.terminal_mutex.unlock();
-            return .{
-                .id = id,
-                .success = true,
-                .result = .{ .ok = "Resized" },
-            };
-        }
-
-        guard.session.terminal.resize(cols, rows) catch {
-            guard.session.terminal_mutex.unlock();
-            return errorResponse(id, .internal, "Failed to resize terminal");
+        const resize_result = resizeTerminal(guard.session, cols, rows);
+        const in_band_size = resize_result.in_band_size orelse {
+            return if (resize_result.already_sized)
+                .{ .id = id, .success = true, .result = .{ .ok = "Resized" } }
+            else
+                errorResponse(id, .internal, "Failed to resize terminal");
         };
-        std.log.info("handleResize: terminal resized to {}x{}", .{
-            guard.session.terminal.cols,
-            guard.session.terminal.rows,
-        });
-        const in_band_size = guard.session.terminal.inner.modes.get(.in_band_size_reports);
-        guard.session.terminal_mutex.unlock();
 
         guard.session.pty.resize(rows, cols) catch {
             return errorResponse(id, .internal, "Failed to resize PTY");
@@ -511,7 +500,7 @@ pub const Daemon = struct {
             var buf: [64]u8 = undefined;
             const report = std.fmt.bufPrint(&buf, "\x1b[48;{};{};0;0t", .{ rows, cols }) catch null;
             if (report) |msg| {
-                _ = guard.session.pty.write(msg) catch |err| {
+                guard.session.pty.write(msg) catch |err| {
                     log.warn("Failed to send in-band size report: {}", .{err});
                 };
             }
@@ -629,7 +618,7 @@ pub const Daemon = struct {
         var i: u32 = 0;
         while (i < params.amount) : (i += 1) {
             if (input.encodeMouse(button, center_row, center_col, true, .{}, .sgr, &buf)) |seq| {
-                _ = guard.session.pty.write(seq) catch {
+                guard.session.pty.write(seq) catch {
                     return errorResponse(id, .internal, "Failed to write to PTY");
                 };
             }
@@ -667,7 +656,7 @@ pub const Daemon = struct {
     }
 
     fn handleShutdown(self: *Daemon, id: []const u8) protocol.Response {
-        self.running = false;
+        self.running.store(false, .seq_cst);
         return .{
             .id = id,
             .success = true,
@@ -677,7 +666,7 @@ pub const Daemon = struct {
 
     /// Stop the daemon
     pub fn stop(self: *Daemon) void {
-        self.running = false;
+        self.running.store(false, .seq_cst);
 
         if (self.server_fd) |fd| {
             posix.close(fd);
@@ -702,6 +691,32 @@ pub const Daemon = struct {
         try file.writeAll(pid_str);
     }
 };
+
+/// Resize terminal under lock. Returns whether in-band size reports are enabled.
+/// On error: in_band_size is null and already_sized indicates no-op vs failure.
+const ResizeResult = struct {
+    in_band_size: ?bool,
+    already_sized: bool,
+};
+
+fn resizeTerminal(s: *Session, cols: u16, rows: u16) ResizeResult {
+    s.terminal_mutex.lock();
+    defer s.terminal_mutex.unlock();
+
+    if (cols == s.terminal.cols and rows == s.terminal.rows) {
+        return .{ .in_band_size = null, .already_sized = true };
+    }
+
+    s.terminal.resize(cols, rows) catch {
+        return .{ .in_band_size = null, .already_sized = false };
+    };
+
+    std.log.info("handleResize: terminal resized to {}x{}", .{ s.terminal.cols, s.terminal.rows });
+    return .{
+        .in_band_size = s.terminal.inner.modes.get(.in_band_size_reports),
+        .already_sized = false,
+    };
+}
 
 fn errorResponse(id: []const u8, code: protocol.ErrorCode, message: []const u8) protocol.Response {
     return .{
@@ -733,6 +748,14 @@ pub fn getPidPath(allocator: Allocator) ![]const u8 {
         return try std.fmt.allocPrint(allocator, "{s}/bootty.pid", .{runtime_dir});
     }
     return allocator.dupe(u8, "/tmp/bootty.pid");
+}
+
+/// Get the log file path
+pub fn getLogPath(allocator: Allocator) ![]const u8 {
+    if (std.posix.getenv("XDG_RUNTIME_DIR")) |runtime_dir| {
+        return try std.fmt.allocPrint(allocator, "{s}/bootty.log", .{runtime_dir});
+    }
+    return allocator.dupe(u8, "/tmp/bootty.log");
 }
 
 /// Check if daemon is running

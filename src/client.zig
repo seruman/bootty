@@ -94,8 +94,6 @@ pub const Client = struct {
     }
 
     fn startDaemon(self: *Client) !void {
-        _ = self;
-
         // Get path to current executable (null-terminated)
         var path_buf: [std.fs.max_path_bytes:0]u8 = undefined;
         const exe_path = std.fs.selfExePath(&path_buf) catch return error.DaemonStartFailed;
@@ -114,7 +112,21 @@ pub const Client = struct {
                 posix.exit(1);
             };
 
-            // Close stdin/stdout; keep stderr for logging unless daemon redirects.
+            // Redirect stderr to log file
+            if (daemon.getLogPath(self.allocator)) |log_path| {
+                defer self.allocator.free(log_path);
+                if (std.fs.cwd().createFile(log_path, .{ .truncate = false })) |log_file| {
+                    log_file.seekFromEnd(0) catch {};
+                    _ = posix.dup2(log_file.handle, 2) catch {};
+                    log_file.close();
+                } else |err| {
+                    std.debug.print("bootty: failed to open log file '{s}': {}\n", .{ log_path, err });
+                }
+            } else |err| {
+                std.debug.print("bootty: failed to get log path: {}\n", .{err});
+            }
+
+            // Close stdin/stdout
             posix.close(0);
             posix.close(1);
 

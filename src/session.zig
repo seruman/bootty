@@ -33,7 +33,7 @@ pub const Session = struct {
 
         fn writeToPty(ctx: ?*anyopaque, data: []const u8) anyerror!void {
             const self: *WriteCtx = @ptrCast(@alignCast(ctx));
-            _ = self.pty.write(data) catch |err| {
+            self.pty.write(data) catch |err| {
                 std.log.err("PTY write error: {}", .{err});
             };
         }
@@ -373,6 +373,13 @@ pub const SessionManager = struct {
         return .{ .session = session, .manager = self };
     }
 
+    /// Get the number of active sessions (thread-safe)
+    pub fn count(self: *SessionManager) u32 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.sessions.count();
+    }
+
     /// Get session by ID
     pub fn get(self: *SessionManager, id: SessionId) ?*Session {
         self.mutex.lock();
@@ -453,13 +460,20 @@ pub const SessionManager = struct {
         while (it.next()) |session_ptr| {
             const session = session_ptr.*;
             const id_str = session.id.toString();
+
+            // Lock terminal_mutex to read cols/rows safely (may be mid-resize)
+            session.terminal_mutex.lock();
+            const cols = session.terminal.cols;
+            const rows = session.terminal.rows;
+            session.terminal_mutex.unlock();
+
             infos[i] = .{
                 .id = try allocator.dupe(u8, &id_str),
                 .name = if (session.name) |n| try allocator.dupe(u8, n) else null,
                 .command = try allocator.dupe(u8, session.command),
                 .created_at = session.created_at,
-                .cols = session.terminal.cols,
-                .rows = session.terminal.rows,
+                .cols = cols,
+                .rows = rows,
             };
             i += 1;
         }
@@ -496,15 +510,7 @@ pub const SessionManager = struct {
         }
 
         if (self.last_session) |last_id| {
-            var found = false;
-            var last_it = self.sessions.keyIterator();
-            while (last_it.next()) |key| {
-                if (key.*.eql(last_id)) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
+            if (!self.sessions.contains(last_id)) {
                 self.last_session = null;
                 var first_it = self.sessions.keyIterator();
                 if (first_it.next()) |key| {
@@ -521,4 +527,137 @@ test "session id" {
     const parsed = SessionId.fromString(&str);
     try std.testing.expect(parsed != null);
     try std.testing.expect(parsed.?.eql(id));
+}
+
+/// Create a minimal session for testing (no PTY/process spawning)
+fn createTestSession(allocator: Allocator, name: ?[]const u8) !struct { id: SessionId, session: *Session } {
+    const id = SessionId.generate();
+    const session = try allocator.create(Session);
+    session.* = .{
+        .id = id,
+        .name = if (name) |n| try allocator.dupe(u8, n) else null,
+        .command = try allocator.dupe(u8, "test"),
+        .created_at = 0,
+        .terminal = try @import("terminal.zig").Terminal.init(allocator, .{}),
+        .pty = Pty{ .master_fd = -1, .slave_fd = -1, .rows = 24, .cols = 80 },
+        .allocator = allocator,
+    };
+    session.running.store(false, .seq_cst);
+    return .{ .id = id, .session = session };
+}
+
+test "resolve by UUID" {
+    const allocator = std.testing.allocator;
+    var mgr = SessionManager.init(allocator);
+    defer mgr.deinit();
+
+    const t = try createTestSession(allocator, null);
+    try mgr.sessions.put(t.id, t.session);
+
+    const id_str = t.id.toString();
+    var guard = try mgr.resolve(&id_str);
+    try std.testing.expect(guard.session.id.eql(t.id));
+    guard.deinit();
+}
+
+test "resolve by name" {
+    const allocator = std.testing.allocator;
+    var mgr = SessionManager.init(allocator);
+    defer mgr.deinit();
+
+    const t = try createTestSession(allocator, "mytest");
+    try mgr.sessions.put(t.id, t.session);
+    try mgr.names.put(try allocator.dupe(u8, "mytest"), t.id);
+
+    var guard = try mgr.resolve("mytest");
+    try std.testing.expect(guard.session.id.eql(t.id));
+    guard.deinit();
+}
+
+test "resolve null uses last session" {
+    const allocator = std.testing.allocator;
+    var mgr = SessionManager.init(allocator);
+    defer mgr.deinit();
+
+    const t = try createTestSession(allocator, null);
+    try mgr.sessions.put(t.id, t.session);
+    mgr.last_session = t.id;
+
+    var guard = try mgr.resolve(null);
+    try std.testing.expect(guard.session.id.eql(t.id));
+    guard.deinit();
+}
+
+test "resolve null falls back to first session" {
+    const allocator = std.testing.allocator;
+    var mgr = SessionManager.init(allocator);
+    defer mgr.deinit();
+
+    const t = try createTestSession(allocator, null);
+    try mgr.sessions.put(t.id, t.session);
+
+    var guard = try mgr.resolve(null);
+    try std.testing.expect(guard.session.id.eql(t.id));
+    guard.deinit();
+}
+
+test "resolve null with no sessions returns error" {
+    const allocator = std.testing.allocator;
+    var mgr = SessionManager.init(allocator);
+    defer mgr.deinit();
+
+    const result = mgr.resolve(null);
+    try std.testing.expectError(error.SessionNotFound, result);
+}
+
+test "resolve unknown name returns error" {
+    const allocator = std.testing.allocator;
+    var mgr = SessionManager.init(allocator);
+    defer mgr.deinit();
+
+    const result = mgr.resolve("nonexistent");
+    try std.testing.expectError(error.SessionNotFound, result);
+}
+
+test "cleanupDead removes exited sessions" {
+    const allocator = std.testing.allocator;
+    var mgr = SessionManager.init(allocator);
+    defer mgr.deinit();
+
+    // Create two sessions — both have child_pid=null so hasExited() returns true
+    const t1 = try createTestSession(allocator, "sess1");
+    try mgr.sessions.put(t1.id, t1.session);
+    try mgr.names.put(try allocator.dupe(u8, "sess1"), t1.id);
+    mgr.last_session = t1.id;
+
+    const t2 = try createTestSession(allocator, "sess2");
+    try mgr.sessions.put(t2.id, t2.session);
+    try mgr.names.put(try allocator.dupe(u8, "sess2"), t2.id);
+
+    try std.testing.expectEqual(@as(u32, 2), mgr.sessions.count());
+
+    // Both sessions are "dead" (child_pid = null)
+    mgr.cleanupDead();
+
+    // All sessions should be removed
+    try std.testing.expectEqual(@as(u32, 0), mgr.sessions.count());
+    try std.testing.expectEqual(@as(u32, 0), mgr.names.count());
+    try std.testing.expect(mgr.last_session == null);
+}
+
+test "cleanupDead updates last_session" {
+    const allocator = std.testing.allocator;
+    var mgr = SessionManager.init(allocator);
+    defer mgr.deinit();
+
+    // Create one dead session set as last_session
+    const t = try createTestSession(allocator, null);
+    try mgr.sessions.put(t.id, t.session);
+    mgr.last_session = t.id;
+
+    mgr.cleanupDead();
+
+    // Dead session cleaned, last_session should be null (no remaining sessions)
+    try std.testing.expect(mgr.last_session == null);
+    try std.testing.expectEqual(@as(u32, 0), mgr.sessions.count());
 }

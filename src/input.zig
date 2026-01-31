@@ -157,7 +157,7 @@ fn mapNameToKey(name: []const u8) ?Key {
 }
 
 /// Map a single ASCII character to a ghostty Key
-fn charToKey(c: u8) ?Key {
+inline fn charToKey(c: u8) ?Key {
     return switch (c) {
         'a', 'A' => .key_a,
         'b', 'B' => .key_b,
@@ -360,4 +360,50 @@ test "encode text newline conversion" {
     defer with_nl.deinit(allocator);
     try std.testing.expect(with_nl.owned);
     try std.testing.expectEqualSlices(u8, "line1\rline2\r", with_nl.text);
+}
+
+test "encode mouse SGR left click" {
+    var buf: [64]u8 = undefined;
+    const result = encodeMouse(.left, 5, 10, true, .{}, .sgr, &buf);
+    try std.testing.expect(result != null);
+    // SGR format: \x1b[<Cb;Col;RowM (1-indexed)
+    try std.testing.expectEqualSlices(u8, "\x1b[<0;11;6M", result.?);
+}
+
+test "encode mouse SGR release" {
+    var buf: [64]u8 = undefined;
+    const result = encodeMouse(.left, 0, 0, false, .{}, .sgr, &buf);
+    try std.testing.expect(result != null);
+    try std.testing.expectEqualSlices(u8, "\x1b[<0;1;1m", result.?);
+}
+
+test "encode mouse SGR right click with modifiers" {
+    var buf: [64]u8 = undefined;
+    const result = encodeMouse(.right, 3, 7, true, .{ .shift = true, .ctrl = true }, .sgr, &buf);
+    try std.testing.expect(result != null);
+    // right=2, +shift(4)+ctrl(16) = 22
+    try std.testing.expectEqualSlices(u8, "\x1b[<22;8;4M", result.?);
+}
+
+test "encode mouse SGR scroll up" {
+    var buf: [64]u8 = undefined;
+    const result = encodeMouse(.scroll_up, 10, 20, true, .{}, .sgr, &buf);
+    try std.testing.expect(result != null);
+    try std.testing.expectEqualSlices(u8, "\x1b[<64;21;11M", result.?);
+}
+
+test "encode mouse X10 left click" {
+    var buf: [64]u8 = undefined;
+    const result = encodeMouse(.left, 0, 0, true, .{}, .x10, &buf);
+    try std.testing.expect(result != null);
+    // X10: \x1b[M then (32+cb) (col+33) (row+33)
+    try std.testing.expectEqualSlices(u8, "\x1b[M\x20\x21\x21", result.?);
+}
+
+test "encode mouse X10 with alt modifier" {
+    var buf: [64]u8 = undefined;
+    const result = encodeMouse(.left, 5, 10, true, .{ .alt = true }, .x10, &buf);
+    try std.testing.expect(result != null);
+    // left=0, +alt(8) = 8; col=10+33=43, row=5+33=38
+    try std.testing.expectEqualSlices(u8, "\x1b[M\x28\x2b\x26", result.?);
 }

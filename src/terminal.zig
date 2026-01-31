@@ -4,15 +4,11 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ghostty_vt = @import("ghostty-vt");
-const vt_handler = @import("vt_handler.zig");
 
 pub const TerminalOptions = struct {
     cols: u16 = 80,
     rows: u16 = 24,
 };
-
-/// Write callback function type for sending responses back to PTY.
-pub const TerminalWriteFn = vt_handler.WriteFn;
 
 pub const Terminal = struct {
     inner: ghostty_vt.Terminal,
@@ -36,26 +32,6 @@ pub const Terminal = struct {
 
     pub fn deinit(self: *Terminal) void {
         self.inner.deinit(self.allocator);
-    }
-
-    /// Feed raw bytes from PTY output into the terminal.
-    /// If write_fn is provided, terminal query responses (DA1, DSR, etc.)
-    /// will be sent back through that callback.
-    pub fn feed(
-        self: *Terminal,
-        data: []const u8,
-        write_fn: ?TerminalWriteFn,
-        write_ctx: ?*anyopaque,
-    ) !void {
-        var handler = vt_handler.Handler.init(&self.inner);
-        if (write_fn) |wfn| {
-            handler.setWriteCallback(write_ctx, wfn);
-        }
-
-        var stream = vt_handler.Stream.initAlloc(self.allocator, handler);
-        defer stream.deinit();
-
-        try stream.nextSlice(data);
     }
 
     /// Resize the terminal

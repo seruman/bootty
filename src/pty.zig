@@ -313,9 +313,13 @@ pub const Pty = struct {
         return posix.read(self.master_fd, buf);
     }
 
-    /// Write to PTY master
-    pub fn write(self: *Pty, data: []const u8) !usize {
-        return posix.write(self.master_fd, data);
+    /// Write all bytes to PTY master, looping on partial writes
+    pub fn write(self: *Pty, data: []const u8) !void {
+        var remaining = data;
+        while (remaining.len > 0) {
+            const n = try posix.write(self.master_fd, remaining);
+            remaining = remaining[n..];
+        }
     }
 
     /// Check if child process has exited
@@ -395,7 +399,7 @@ test "pty in-band size report reaches child" {
     var payload: [report.len + 1]u8 = undefined;
     @memcpy(payload[0..report.len], report);
     payload[report.len] = '\n';
-    _ = try pty.write(&payload);
+    try pty.write(&payload);
 
     var output = std.array_list.Managed(u8).init(allocator);
     defer output.deinit();

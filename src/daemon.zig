@@ -752,6 +752,9 @@ pub fn getPidPath(allocator: Allocator) ![]const u8 {
 
 /// Get the log file path
 pub fn getLogPath(allocator: Allocator) ![]const u8 {
+    if (std.posix.getenv("BOOTTY_LOG_PATH")) |path| {
+        return try allocator.dupe(u8, path);
+    }
     if (std.posix.getenv("XDG_RUNTIME_DIR")) |runtime_dir| {
         return try std.fmt.allocPrint(allocator, "{s}/bootty.log", .{runtime_dir});
     }

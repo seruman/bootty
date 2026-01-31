@@ -8,6 +8,7 @@ const SessionManager = @import("session.zig").SessionManager;
 const protocol = @import("protocol.zig");
 const screen_export = @import("export.zig");
 const input = @import("input.zig");
+const ghostty = @import("ghostty-vt");
 const mvzr = @import("mvzr");
 const log = std.log.scoped(.daemon);
 
@@ -386,17 +387,13 @@ pub const Daemon = struct {
 
         if (params.keys) |keys| {
             guard.session.terminal_mutex.lock();
-            const app_cursor = guard.session.terminal.applicationCursorMode();
+            var opts = input.KeyEncodeOptions.fromTerminal(&guard.session.terminal.inner);
             guard.session.terminal_mutex.unlock();
+            opts.macos_option_as_alt = .false;
             var buf: [32]u8 = undefined;
 
             for (keys) |key| {
-                const encoded = if (std.mem.indexOfScalar(u8, key, '+') != null)
-                    input.encodeKeyCombo(key, app_cursor, &buf)
-                else
-                    input.encodeKey(key, app_cursor);
-
-                if (encoded) |seq| {
+                if (input.encodeKey(key, opts, &buf)) |seq| {
                     _ = guard.session.pty.write(seq) catch {
                         return errorResponse(id, .internal, "Failed to write to PTY");
                     };

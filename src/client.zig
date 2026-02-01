@@ -168,8 +168,12 @@ pub const Client = struct {
         self.read_pos = 0;
     }
 
-    /// Send a request and wait for response
+    /// Send a request and wait for response.
+    /// Reconnects automatically since the daemon handles one request
+    /// per connection.
     pub fn request(self: *Client, cmd: protocol.Command) !ParsedResponse {
+        self.disconnect();
+        if (!self.tryConnect()) return error.NotConnected;
         const fd = self.fd orelse return error.NotConnected;
 
         // Generate request ID
@@ -371,6 +375,26 @@ pub const Client = struct {
         });
     }
 
+    pub fn click(
+        self: *Client,
+        session: ?[]const u8,
+        row: u16,
+        col: u16,
+        modifiers: ?protocol.Modifiers,
+    ) !ParsedResponse {
+        return self.request(.{
+            .send = .{
+                .session = session,
+                .mouse = .{
+                    .button = .left,
+                    .row = row,
+                    .col = col,
+                    .modifiers = modifiers,
+                },
+            },
+        });
+    }
+
     pub fn scroll(
         self: *Client,
         session: ?[]const u8,
@@ -446,7 +470,7 @@ test "e2e spawn wait shutdown" {
     defer client.deinit();
     try client.connect();
 
-    var spawn_resp = try client.spawn("/bin/sh", &[_][]const u8{ "-c", "printf ready" }, null, null, null, null);
+    var spawn_resp = try client.spawn("/bin/sh", &[_][]const u8{ "-c", "printf ready; sleep 10" }, null, null, null, null);
     defer spawn_resp.deinit();
 
     const session_id = spawn_resp.value.result.?.session_created.session_id;
@@ -461,5 +485,147 @@ test "e2e spawn wait shutdown" {
     var close_resp = try client.closeSession(session_copy);
     defer close_resp.deinit();
     var shutdown_resp = try client.shutdown();
+    defer shutdown_resp.deinit();
+}
+
+test "e2e click sends press and release" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const socket_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/bootty.sock", .{tmp.sub_path});
+    defer allocator.free(socket_path);
+    const socket_path_z = try allocator.dupeZ(u8, socket_path);
+    defer allocator.free(socket_path_z);
+
+    if (c.setenv("BOOTTY_SOCKET", socket_path_z.ptr, 1) != 0) {
+        return error.EnvironmentFailure;
+    }
+    defer _ = c.unsetenv("BOOTTY_SOCKET");
+
+    var d = try daemon.Daemon.init(allocator);
+    defer d.deinit();
+    try d.start();
+
+    const run_thread = try std.Thread.spawn(.{}, struct {
+        fn run(ctx: *daemon.Daemon) void {
+            ctx.run() catch |err| {
+                std.debug.print("daemon run failed: {}\n", .{err});
+            };
+        }
+    }.run, .{&d});
+    defer {
+        d.stop();
+        run_thread.join();
+    }
+
+    var client_inst = try Client.init(allocator);
+    defer client_inst.deinit();
+    try client_inst.connect();
+
+    // cat -v makes escape chars visible (ESC -> ^[) so we can assert
+    // on the SGR mouse sequences in the screenshot.
+    var spawn_resp = try client_inst.spawn("/bin/sh", &[_][]const u8{ "-c", "cat -v" }, null, null, null, null);
+    defer spawn_resp.deinit();
+
+    const session_id = spawn_resp.value.result.?.session_created.session_id;
+    const session_copy = try allocator.dupe(u8, session_id);
+    defer allocator.free(session_copy);
+
+    var click_resp = try client_inst.click(session_copy, 5, 10, null);
+    defer click_resp.deinit();
+    try std.testing.expect(click_resp.value.success);
+
+    std.Thread.sleep(200 * std.time.ns_per_ms);
+
+    var ss_resp = try client_inst.screenshot(session_copy, .text);
+    defer ss_resp.deinit();
+    const content = ss_resp.value.result.?.screenshot.content;
+
+    // SGR left-click at row=5,col=10 (1-indexed: row=6,col=11).
+    // Press ends with 'M', release ends with 'm'.
+    const has_press = std.mem.indexOf(u8, content, "^[[<0;11;6M") != null;
+    const has_release = std.mem.indexOf(u8, content, "^[[<0;11;6m") != null;
+
+    if (!has_press) {
+        std.debug.print("FAIL: click press sequence not found in screenshot:\n{s}\n", .{content});
+    }
+    if (!has_release) {
+        std.debug.print("FAIL: click release sequence not found in screenshot:\n{s}\n", .{content});
+    }
+
+    try std.testing.expect(has_press);
+    try std.testing.expect(has_release);
+
+    var close_resp = try client_inst.closeSession(session_copy);
+    defer close_resp.deinit();
+    var shutdown_resp = try client_inst.shutdown();
+    defer shutdown_resp.deinit();
+}
+
+test "e2e scroll sends events" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const socket_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/bootty.sock", .{tmp.sub_path});
+    defer allocator.free(socket_path);
+    const socket_path_z = try allocator.dupeZ(u8, socket_path);
+    defer allocator.free(socket_path_z);
+
+    if (c.setenv("BOOTTY_SOCKET", socket_path_z.ptr, 1) != 0) {
+        return error.EnvironmentFailure;
+    }
+    defer _ = c.unsetenv("BOOTTY_SOCKET");
+
+    var d = try daemon.Daemon.init(allocator);
+    defer d.deinit();
+    try d.start();
+
+    const run_thread = try std.Thread.spawn(.{}, struct {
+        fn run(ctx: *daemon.Daemon) void {
+            ctx.run() catch |err| {
+                std.debug.print("daemon run failed: {}\n", .{err});
+            };
+        }
+    }.run, .{&d});
+    defer {
+        d.stop();
+        run_thread.join();
+    }
+
+    var client_inst = try Client.init(allocator);
+    defer client_inst.deinit();
+    try client_inst.connect();
+
+    var spawn_resp = try client_inst.spawn("/bin/sh", &[_][]const u8{ "-c", "cat -v" }, null, null, null, null);
+    defer spawn_resp.deinit();
+
+    const session_id = spawn_resp.value.result.?.session_created.session_id;
+    const session_copy = try allocator.dupe(u8, session_id);
+    defer allocator.free(session_copy);
+
+    var scroll_resp = try client_inst.scroll(session_copy, .up, 2);
+    defer scroll_resp.deinit();
+    try std.testing.expect(scroll_resp.value.success);
+
+    std.Thread.sleep(200 * std.time.ns_per_ms);
+
+    var ss_resp = try client_inst.screenshot(session_copy, .text);
+    defer ss_resp.deinit();
+    const content = ss_resp.value.result.?.screenshot.content;
+
+    // SGR scroll_up button code is 64, sent at center of terminal.
+    const has_scroll = std.mem.indexOf(u8, content, "^[[<64;") != null;
+
+    if (!has_scroll) {
+        std.debug.print("FAIL: scroll sequence not found in screenshot:\n{s}\n", .{content});
+    }
+
+    try std.testing.expect(has_scroll);
+
+    var close_resp = try client_inst.closeSession(session_copy);
+    defer close_resp.deinit();
+    var shutdown_resp = try client_inst.shutdown();
     defer shutdown_resp.deinit();
 }

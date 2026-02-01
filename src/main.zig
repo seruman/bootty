@@ -529,3 +529,15 @@ fn printUsage() !void {
     );
     try stdout.flush();
 }
+
+test {
+    _ = @import("client.zig");
+    _ = @import("daemon.zig");
+    _ = @import("export.zig");
+    _ = @import("input.zig");
+    _ = @import("protocol.zig");
+    _ = @import("pty.zig");
+    _ = @import("session.zig");
+    _ = @import("terminal.zig");
+    _ = @import("vt_handler.zig");
+}

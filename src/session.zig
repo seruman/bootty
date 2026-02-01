@@ -262,6 +262,11 @@ pub const SessionManager = struct {
         }
 
         self.sessions.deinit();
+
+        var name_it = self.names.keyIterator();
+        while (name_it.next()) |key_ptr| {
+            self.allocator.free(key_ptr.*);
+        }
         self.names.deinit();
     }
 

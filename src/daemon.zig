@@ -54,7 +54,8 @@ pub const Daemon = struct {
     pub fn start(self: *Daemon) !void {
         // Remove stale socket if exists
         std.fs.cwd().deleteFile(self.socket_path) catch |err| {
-            log.warn("Failed to remove stale socket: {}", .{err});
+            if (err != error.FileNotFound)
+                log.warn("Failed to remove stale socket: {}", .{err});
         };
 
         // Create socket
@@ -425,6 +426,16 @@ pub const Daemon = struct {
                     return errorResponse(id, .internal, "Failed to write to PTY");
                 };
             }
+
+            // Scroll events are press-only, all others need a release.
+            const is_scroll = mouse.button == .scroll_up or mouse.button == .scroll_down;
+            if (!is_scroll) {
+                if (input.encodeMouse(button, mouse.row, mouse.col, false, mods, .sgr, &buf)) |seq| {
+                    guard.session.pty.write(seq) catch {
+                        return errorResponse(id, .internal, "Failed to write to PTY");
+                    };
+                }
+            }
         }
 
         return .{
@@ -675,10 +686,12 @@ pub const Daemon = struct {
 
         // Clean up files
         std.fs.cwd().deleteFile(self.socket_path) catch |err| {
-            log.warn("Failed to remove socket: {}", .{err});
+            if (err != error.FileNotFound)
+                log.warn("Failed to remove socket: {}", .{err});
         };
         std.fs.cwd().deleteFile(self.pid_path) catch |err| {
-            log.warn("Failed to remove pid file: {}", .{err});
+            if (err != error.FileNotFound)
+                log.warn("Failed to remove pid file: {}", .{err});
         };
     }
 

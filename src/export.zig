@@ -107,6 +107,12 @@ pub fn formatTextWithCursor(
 }
 
 const ghostty_vt = @import("ghostty-vt");
+const vt_handler = @import("vt_handler.zig");
+
+fn testStream(terminal: *Terminal) vt_handler.Stream {
+    const handler = vt_handler.Handler.init(&terminal.inner);
+    return vt_handler.Stream.init(handler);
+}
 
 test "formatTextWithCursor at line start" {
     const allocator = std.testing.allocator;
@@ -137,11 +143,9 @@ test "export text format" {
     var terminal = try Terminal.init(allocator, .{ .cols = 40, .rows = 5 });
     defer terminal.deinit();
 
-    // Feed some text into the terminal via ghostty's internal API
-    var handler = ghostty_vt.Stream(ghostty_vt.Terminal.ScreenHandler).init(.{
-        .t = &terminal.inner,
-    });
-    try handler.nextSlice("Hello, bootty!");
+    var stream = testStream(&terminal);
+    defer stream.deinit();
+    try stream.nextSlice("Hello, bootty!");
 
     const screenshot = try exportScreen(allocator, &terminal, .text);
     defer allocator.free(screenshot.content);
@@ -156,11 +160,9 @@ test "export vt format contains escape sequences" {
     var terminal = try Terminal.init(allocator, .{ .cols = 40, .rows = 5 });
     defer terminal.deinit();
 
-    // Feed colored text
-    var handler = ghostty_vt.Stream(ghostty_vt.Terminal.ScreenHandler).init(.{
-        .t = &terminal.inner,
-    });
-    try handler.nextSlice("\x1b[31mRed text\x1b[0m");
+    var stream = testStream(&terminal);
+    defer stream.deinit();
+    try stream.nextSlice("\x1b[31mRed text\x1b[0m");
 
     const screenshot = try exportScreen(allocator, &terminal, .vt);
     defer allocator.free(screenshot.content);
@@ -175,10 +177,9 @@ test "export html format contains markup" {
     var terminal = try Terminal.init(allocator, .{ .cols = 40, .rows = 5 });
     defer terminal.deinit();
 
-    var handler = ghostty_vt.Stream(ghostty_vt.Terminal.ScreenHandler).init(.{
-        .t = &terminal.inner,
-    });
-    try handler.nextSlice("Test output");
+    var stream = testStream(&terminal);
+    defer stream.deinit();
+    try stream.nextSlice("Test output");
 
     const screenshot = try exportScreen(allocator, &terminal, .html);
     defer allocator.free(screenshot.content);
@@ -192,10 +193,9 @@ test "export json format is valid JSON" {
     var terminal = try Terminal.init(allocator, .{ .cols = 40, .rows = 5 });
     defer terminal.deinit();
 
-    var handler = ghostty_vt.Stream(ghostty_vt.Terminal.ScreenHandler).init(.{
-        .t = &terminal.inner,
-    });
-    try handler.nextSlice("json test");
+    var stream = testStream(&terminal);
+    defer stream.deinit();
+    try stream.nextSlice("json test");
 
     const screenshot = try exportScreen(allocator, &terminal, .json);
     defer allocator.free(screenshot.content);

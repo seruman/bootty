@@ -591,7 +591,17 @@ pub const Daemon = struct {
             std.Thread.sleep(100 * std.time.ns_per_ms);
         }
 
-        return errorResponse(id, .timeout, "Pattern not found within timeout");
+        const elapsed = @as(u64, @intCast(std.time.milliTimestamp() - start_time));
+        return .{
+            .id = id,
+            .success = true,
+            .result = .{
+                .wait = .{
+                    .found = false,
+                    .elapsed_ms = elapsed,
+                },
+            },
+        };
     }
 
     fn matchWait(

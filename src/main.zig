@@ -84,7 +84,15 @@ fn runClient(allocator: Allocator, command: []const u8, args: []const []const u8
 
     var parsed = try dispatchCommand(allocator, &client, command, args);
     defer parsed.deinit();
-    try printResponse(allocator, parsed.value);
+    try printResponse(parsed.value);
+
+    // Non-zero exit for daemon-level failures
+    if (!parsed.value.success) return error.CommandFailed;
+
+    // Non-zero exit when wait times out (found=false)
+    if (parsed.value.result) |result| {
+        if (result == .wait and !result.wait.found) return error.PatternNotFound;
+    }
 }
 
 fn dispatchCommand(
@@ -424,7 +432,7 @@ fn handleScroll(client: *Client, args: []const []const u8) !ParsedResponse {
     return client.scroll(session, direction.?, amount);
 }
 
-fn printResponse(_: Allocator, response: protocol.Response) !void {
+fn printResponse(response: protocol.Response) !void {
     var buf: [4096]u8 = undefined;
     var stdout_writer = std.fs.File.stdout().writer(&buf);
     const stdout = &stdout_writer.interface;

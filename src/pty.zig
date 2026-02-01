@@ -331,17 +331,13 @@ pub const Pty = struct {
 
     /// Check if child process has exited
     pub fn hasExited(self: *Pty) bool {
-        if (self.child_pid) |pid| {
-            const result = posix.waitpid(pid, std.c.W.NOHANG);
-            if (result.pid != 0) {
-                log.info("Child {d} exited with status {d}", .{ pid, result.status });
-                self.exit_status = result.status;
-                self.child_pid = null;
-                return true;
-            }
-            return false;
+        const pid = self.child_pid orelse return true;
+        if (self.waitpidNohang(pid)) {
+            log.info("Child {d} exited", .{pid});
+            self.child_pid = null;
+            return true;
         }
-        return true;
+        return false;
     }
 
     /// Get exit code from exit status (only valid after hasExited returns true)
@@ -356,29 +352,56 @@ pub const Pty = struct {
         return sig +| 128;
     }
 
-    /// Kill the child process
+    /// Kill the child process.
+    /// Safe to call even if the child was already reaped by readThread's
+    /// hasExited() — uses raw waitpid to handle ECHILD gracefully.
     pub fn kill(self: *Pty) void {
-        if (self.child_pid) |pid| {
-            // Try graceful shutdown first
-            posix.kill(pid, posix.SIG.TERM) catch |err| {
-                log.warn("Failed to send SIGTERM to {d}: {}", .{ pid, err });
-            };
+        const pid = self.child_pid orelse return;
 
-            // Check if it exited after SIGTERM
-            std.Thread.sleep(100 * std.time.ns_per_ms);
-            const term_result = posix.waitpid(pid, std.c.W.NOHANG);
-            if (term_result.pid != 0) {
-                self.child_pid = null;
-                return;
-            }
-
-            // Force kill — SIGKILL guarantees termination so blocking wait is safe
-            posix.kill(pid, posix.SIG.KILL) catch |err| {
-                log.warn("Failed to send SIGKILL to {d}: {}", .{ pid, err });
-            };
-            _ = posix.waitpid(pid, 0);
+        // Try graceful shutdown first
+        posix.kill(pid, posix.SIG.TERM) catch {
+            // Process may already be dead — that's fine
             self.child_pid = null;
+            return;
+        };
+
+        // Check if it exited after SIGTERM
+        std.Thread.sleep(100 * std.time.ns_per_ms);
+        if (self.waitpidNohang(pid)) {
+            self.child_pid = null;
+            return;
         }
+
+        // Force kill
+        posix.kill(pid, posix.SIG.KILL) catch {
+            self.child_pid = null;
+            return;
+        };
+        self.waitpidBlocking(pid);
+        self.child_pid = null;
+    }
+
+    /// Non-blocking waitpid that handles ECHILD (already reaped).
+    /// Returns true if child exited (or was already reaped).
+    fn waitpidNohang(self: *Pty, pid: posix.pid_t) bool {
+        var status: c_int = undefined;
+        const rc = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+        if (rc > 0) {
+            self.exit_status = @bitCast(status);
+            return true;
+        }
+        if (rc < 0) return true; // ECHILD — already reaped
+        return false; // rc == 0 — still running
+    }
+
+    /// Blocking waitpid that handles ECHILD (already reaped).
+    fn waitpidBlocking(self: *Pty, pid: posix.pid_t) void {
+        var status: c_int = undefined;
+        const rc = std.c.waitpid(pid, &status, 0);
+        if (rc > 0) {
+            self.exit_status = @bitCast(status);
+        }
+        // rc < 0 (ECHILD) means already reaped — that's fine
     }
 
     /// Close the PTY

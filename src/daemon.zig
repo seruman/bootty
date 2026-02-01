@@ -957,6 +957,17 @@ fn extractRow(text: []const u8, row: u16) []const u8 {
     return "";
 }
 
+/// Comptime mapping of signal names to their POSIX signal numbers.
+const signal_map = .{
+    .{ "HUP", posix.SIG.HUP },     .{ "INT", posix.SIG.INT },
+    .{ "QUIT", posix.SIG.QUIT },   .{ "KILL", posix.SIG.KILL },
+    .{ "TERM", posix.SIG.TERM },   .{ "USR1", posix.SIG.USR1 },
+    .{ "USR2", posix.SIG.USR2 },   .{ "CONT", posix.SIG.CONT },
+    .{ "STOP", posix.SIG.STOP },   .{ "TSTP", posix.SIG.TSTP },
+    .{ "WINCH", posix.SIG.WINCH }, .{ "PIPE", posix.SIG.PIPE },
+    .{ "ALRM", posix.SIG.ALRM },   .{ "CHLD", posix.SIG.CHLD },
+};
+
 /// Parse a signal name (e.g. "TERM", "SIGTERM") or number (e.g. "15") into a signal value.
 fn parseSignal(name: []const u8) ?u6 {
     // Try numeric first
@@ -964,20 +975,10 @@ fn parseSignal(name: []const u8) ?u6 {
         return sig;
     } else |_| {}
 
-    // Strip optional "SIG" prefix
+    // Strip optional "SIG" prefix and match against comptime map
     const bare = if (std.mem.startsWith(u8, name, "SIG")) name[3..] else name;
 
-    const map = .{
-        .{ "HUP", posix.SIG.HUP },     .{ "INT", posix.SIG.INT },
-        .{ "QUIT", posix.SIG.QUIT },   .{ "KILL", posix.SIG.KILL },
-        .{ "TERM", posix.SIG.TERM },   .{ "USR1", posix.SIG.USR1 },
-        .{ "USR2", posix.SIG.USR2 },   .{ "CONT", posix.SIG.CONT },
-        .{ "STOP", posix.SIG.STOP },   .{ "TSTP", posix.SIG.TSTP },
-        .{ "WINCH", posix.SIG.WINCH }, .{ "PIPE", posix.SIG.PIPE },
-        .{ "ALRM", posix.SIG.ALRM },   .{ "CHLD", posix.SIG.CHLD },
-    };
-
-    inline for (map) |entry| {
+    inline for (signal_map) |entry| {
         if (std.ascii.eqlIgnoreCase(bare, entry[0])) return entry[1];
     }
 

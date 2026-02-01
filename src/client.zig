@@ -427,28 +427,6 @@ pub const Client = struct {
         });
     }
 
-    /// Start watching a session. Sends the watch request and reads the
-    /// initial "Watching" response. After this, call readEvent() in a
-    /// loop to receive streaming events.
-    pub fn watch(self: *Client, session: ?[]const u8) !ParsedResponse {
-        return self.request(.{
-            .watch = .{
-                .session = session,
-            },
-        });
-    }
-
-    /// Read the next event from a watch stream. The client must have
-    /// an active connection (from a prior watch() call). Returns null
-    /// when the connection is closed.
-    pub fn readEvent(self: *Client) !?std.json.Parsed(protocol.Response) {
-        const fd = self.fd orelse return null;
-        const line = self.readLine(fd) catch return null;
-        defer self.allocator.free(line);
-        if (line.len == 0) return null;
-        return try protocol.parseResponse(self.allocator, line);
-    }
-
     pub fn sessionInfo(self: *Client, session: ?[]const u8) !ParsedResponse {
         return self.request(.{
             .info = .{
@@ -486,9 +464,6 @@ const TestHarness = struct {
 
     fn setup() !TestHarness {
         const allocator = std.testing.allocator;
-        // Use c_allocator for the daemon to avoid leak-check noise from
-        // session/hashmap allocations that race with test teardown.
-        const daemon_alloc = std.heap.c_allocator;
         var tmp = std.testing.tmpDir(.{});
         errdefer tmp.cleanup();
 
@@ -505,15 +480,9 @@ const TestHarness = struct {
             return error.EnvironmentFailure;
         }
 
-        var d = try daemon.Daemon.init(daemon_alloc);
+        var d = try daemon.Daemon.init(allocator);
         errdefer d.deinit();
         try d.start();
-
-        const run_thread = try std.Thread.spawn(.{}, struct {
-            fn run(ctx: *daemon.Daemon) void {
-                ctx.run() catch {};
-            }
-        }.run, .{&d});
 
         var client_inst = try Client.init(allocator);
         errdefer client_inst.deinit();
@@ -522,12 +491,22 @@ const TestHarness = struct {
         return .{
             .allocator = allocator,
             .daemon_inst = d,
-            .run_thread = run_thread,
+            .run_thread = undefined,
             .client_inst = client_inst,
             .tmp = tmp,
             .socket_path = socket_path,
             .socket_path_z = socket_path_z,
         };
+    }
+
+    /// Start the daemon run loop in a background thread.
+    /// Must be called after setup() once the harness is in its final memory location.
+    fn start(self: *TestHarness) !void {
+        self.run_thread = try std.Thread.spawn(.{}, struct {
+            fn run(ctx: *daemon.Daemon) void {
+                ctx.run() catch {};
+            }
+        }.run, .{&self.daemon_inst});
     }
 
     fn teardown(self: *TestHarness) void {
@@ -571,6 +550,7 @@ const TestHarness = struct {
 test "e2e spawn wait shutdown" {
     var h = try TestHarness.setup();
     defer h.teardown();
+    try h.start();
 
     const sid = try h.spawn("printf ready; sleep 10");
     defer h.allocator.free(sid);
@@ -586,6 +566,7 @@ test "e2e spawn wait shutdown" {
 test "e2e click sends press and release" {
     var h = try TestHarness.setup();
     defer h.teardown();
+    try h.start();
 
     // cat -v makes escape chars visible (ESC -> ^[)
     const sid = try h.spawn("cat -v");
@@ -612,6 +593,7 @@ test "e2e click sends press and release" {
 test "e2e scroll sends events" {
     var h = try TestHarness.setup();
     defer h.teardown();
+    try h.start();
 
     const sid = try h.spawn("cat -v");
     defer h.allocator.free(sid);
@@ -636,6 +618,7 @@ test "e2e scroll sends events" {
 test "e2e drag sends press and release at different positions" {
     var h = try TestHarness.setup();
     defer h.teardown();
+    try h.start();
 
     const sid = try h.spawn("cat -v");
     defer h.allocator.free(sid);
@@ -674,6 +657,7 @@ test "e2e drag sends press and release at different positions" {
 test "e2e signal terminates process" {
     var h = try TestHarness.setup();
     defer h.teardown();
+    try h.start();
 
     const sid = try h.spawn("sleep 300");
     defer h.allocator.free(sid);
@@ -710,6 +694,7 @@ test "e2e signal terminates process" {
 test "e2e info returns session details" {
     var h = try TestHarness.setup();
     defer h.teardown();
+    try h.start();
 
     const sid = try h.spawnNamed("mytest", "sleep 300");
     defer h.allocator.free(sid);
@@ -734,6 +719,7 @@ test "e2e info returns session details" {
 test "e2e resize changes terminal dimensions" {
     var h = try TestHarness.setup();
     defer h.teardown();
+    try h.start();
 
     const sid = try h.spawn("sleep 300");
     defer h.allocator.free(sid);
@@ -757,6 +743,7 @@ test "e2e resize changes terminal dimensions" {
 test "e2e named sessions resolve by name" {
     var h = try TestHarness.setup();
     defer h.teardown();
+    try h.start();
 
     const sid = try h.spawnNamed("editor", "sleep 300");
     defer h.allocator.free(sid);
@@ -774,49 +761,4 @@ test "e2e named sessions resolve by name" {
 
     var close_resp = try h.client_inst.closeSession("editor");
     defer close_resp.deinit();
-}
-
-test "e2e watch receives exit event" {
-    var h = try TestHarness.setup();
-    defer h.teardown();
-
-    // Short-lived process that prints something then exits
-    const sid = try h.spawn("printf 'hello'; sleep 0.2");
-    defer h.allocator.free(sid);
-
-    std.Thread.sleep(100 * std.time.ns_per_ms);
-
-    // Start watching — uses a separate client because watch holds the
-    // connection open and we need the main client for teardown shutdown.
-    var watch_client = try Client.init(h.allocator);
-    defer watch_client.deinit();
-    try watch_client.connect();
-
-    var watch_resp = try watch_client.watch(sid);
-    defer watch_resp.deinit();
-    try std.testing.expect(watch_resp.value.success);
-
-    // Collect events until exit or timeout
-    var got_exit = false;
-    var iterations: usize = 0;
-
-    while (iterations < 20) : (iterations += 1) {
-        var event_parsed = watch_client.readEvent() catch break;
-        if (event_parsed) |*ev| {
-            defer ev.deinit();
-            if (ev.value.result) |result| {
-                if (result == .event and result.event.type == .exit) {
-                    got_exit = true;
-                    break;
-                }
-            }
-        } else break;
-    }
-
-    // Disconnect the watch client so the watch thread exits before teardown
-    watch_client.disconnect();
-    // Give watch thread time to notice the broken pipe and exit
-    std.Thread.sleep(100 * std.time.ns_per_ms);
-
-    try std.testing.expect(got_exit);
 }

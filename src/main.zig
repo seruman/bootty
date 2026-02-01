@@ -164,7 +164,7 @@ fn dispatchCommand(
     } else if (std.mem.eql(u8, command, "shutdown")) {
         return client.shutdown();
     } else {
-        std.debug.print("Unknown command: {s}\n", .{command});
+        std.debug.print("Error: Unknown command '{s}'\n", .{command});
         try printUsage();
         return error.UnknownCommand;
     }
@@ -316,7 +316,7 @@ fn handleScreenshot(client: *Client, args: []const []const u8) !ParsedResponse {
             } else if (std.mem.eql(u8, fmt, "vt")) {
                 format = .vt;
             } else {
-                std.debug.print("Unknown format: {s}\n", .{fmt});
+                std.debug.print("Error: Unknown format '{s}' (use text, html, json, or vt)\n", .{fmt});
                 return error.InvalidArgument;
             }
         }
@@ -474,7 +474,7 @@ fn handleClick(client: *Client, args: []const []const u8) !ParsedResponse {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
             button = parseMouseButton(args[i]) orelse {
-                std.debug.print("Unknown button: {s}\n", .{args[i]});
+                std.debug.print("Error: Unknown button '{s}' (use left, right, or middle)\n", .{args[i]});
                 return error.InvalidArgument;
             };
         } else if (std.mem.eql(u8, arg, "--shift")) {
@@ -574,7 +574,7 @@ fn handleScroll(client: *Client, args: []const []const u8) !ParsedResponse {
         } else if (!std.mem.startsWith(u8, arg, "-")) {
             // Try to parse as amount
             amount = std.fmt.parseInt(u32, arg, 10) catch {
-                std.debug.print("Invalid scroll amount: {s}\n", .{arg});
+                std.debug.print("Error: Invalid scroll amount '{s}'\n", .{arg});
                 return error.InvalidArgument;
             };
         }

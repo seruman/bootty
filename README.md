@@ -21,6 +21,11 @@ bootty key : q ! Enter
 bootty kill editor
 ```
 
+Global flags:
+
+    bootty --json <command> ...    Output raw JSON responses
+    bootty --version               Print version and exit
+
 Commands
 --------
 
@@ -31,16 +36,19 @@ starts automatically on the first command if not already running.
 
     bootty spawn [options] [shell] [args...]
 
-    --name, -n <name>    Session name (default: auto-generated UUID)
-    --cols, -c <cols>    Terminal width (default: 80)
-    --rows, -r <rows>    Terminal height (default: 24)
-    --cwd, -d <path>     Working directory
+    --name, -n <name>       Session name (default: auto-generated UUID)
+    --cols, -c <cols>       Terminal width (default: 80)
+    --rows, -r <rows>       Terminal height (default: 24)
+    --cwd, -d <path>        Working directory
+    --env <KEY=VALUE>       Set environment variable (repeatable)
 
+Session names must match `[a-zA-Z0-9_-]{1,64}`.
 If no shell is given, the default login shell is used.
 
 ```
 bootty spawn --name dev bash
 bootty spawn --cols 120 --rows 40 /bin/sh -c "make && ./run"
+bootty spawn --env EDITOR=vim --env LANG=en_US.UTF-8
 ```
 
 ### type
@@ -49,11 +57,16 @@ Send raw text to the terminal. Characters are written directly to the PTY.
 Multiple arguments are joined with spaces. Use `key` instead for special
 keys or modifier combos.
 
-    bootty type [--session <id>] <text...>
+    bootty type [--session <id>] [--paste] [--stdin] <text...>
+
+    --paste, -p    Wrap text in bracketed paste sequences
+    --stdin        Read text from stdin
 
 ```
 bootty type "ls -la"
 bootty type hello world     # same as "hello world"
+bootty type --paste "multi\nline\ntext"
+echo "hello" | bootty type --stdin
 ```
 
 ### key
@@ -96,22 +109,42 @@ bootty screenshot --format html > output.html
 
 Block until a pattern appears on screen or the timeout expires.
 
-    bootty wait [--session <id>] [--regex] [--timeout <ms>] <pattern>
+    bootty wait [--session <id>] [--regex] [--timeout <ms>] [--row <n>] <pattern>
+
+    --regex, -e        Use regex matching
+    --timeout, -t <ms> Timeout in milliseconds (default: 30000)
+    --row <n>          Only check specific row (0-indexed)
+
+Exit code is non-zero when pattern is not found (timeout).
 
 ```
 bootty wait "Ready" --timeout 5000
 bootty wait "Error: .*" --regex
+bootty wait --row 0 "user@host"
 ```
 
 ### click
 
 Send a mouse click (press + release) at the given row and column (0-indexed).
 
-    bootty click [--session <id>] [--shift] [--ctrl] [--alt] <row> <col>
+    bootty click [--session <id>] [--button <btn>] [--shift] [--ctrl] [--alt] <row> <col>
+
+    --button, -b <btn>  Button: left, right, middle (default: left)
 
 ```
 bootty click 10 20
 bootty click --ctrl 0 0
+bootty click --button right 5 10
+```
+
+### drag
+
+Send a mouse drag (press at start, release at end).
+
+    bootty drag [--session <id>] <start_row> <start_col> <end_row> <end_col>
+
+```
+bootty drag 0 0 10 40
 ```
 
 ### scroll
@@ -133,6 +166,30 @@ Resize the terminal.
 
 ```
 bootty resize 120 40
+```
+
+### signal
+
+Send a signal to a session's child process without closing the session.
+Accepts signal names (TERM, HUP, SIGKILL) or numbers (15, 1, 9).
+
+    bootty signal [--session <id>] <signal>
+
+```
+bootty signal TERM
+bootty signal 9 --session editor
+bootty signal SIGSTOP
+```
+
+### info
+
+Show detailed information about a session.
+
+    bootty info [--session <id>] [name-or-id]
+
+```
+bootty info
+bootty info editor
 ```
 
 ### kill

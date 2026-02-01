@@ -370,27 +370,10 @@ pub const Daemon = struct {
     }
 
     fn handleSpawn(self: *Daemon, id: []const u8, params: protocol.SpawnParams) protocol.Response {
-        // Use zsh by default (more reliable on macOS), fall back to $SHELL or /bin/sh
-        const shell = params.shell orelse std.posix.getenv("SHELL") orelse "/bin/sh";
-        var command_list = std.array_list.Managed([]const u8).init(self.allocator);
-        defer command_list.deinit();
-
-        command_list.append(shell) catch {
+        const command_list = self.buildSpawnCommand(params) orelse {
             return errorResponse(id, .spawn_failed, "Memory allocation failed");
         };
-
-        if (params.args) |args| {
-            for (args) |arg| {
-                command_list.append(arg) catch {
-                    return errorResponse(id, .spawn_failed, "Memory allocation failed");
-                };
-            }
-        } else {
-            // Add interactive flag for shells that need it
-            command_list.append("-i") catch {
-                return errorResponse(id, .spawn_failed, "Memory allocation failed");
-            };
-        }
+        defer command_list.deinit();
 
         const cols = params.cols orelse 80;
         const rows = params.rows orelse 24;
@@ -416,33 +399,59 @@ pub const Daemon = struct {
             return errorResponse(id, .spawn_failed, msg);
         };
 
+        return self.buildSpawnResponse(id, session_id, params, cols, rows);
+    }
+
+    /// Build the command list for spawning (shell + args).
+    fn buildSpawnCommand(self: *Daemon, params: protocol.SpawnParams) ?std.array_list.Managed([]const u8) {
+        const shell = params.shell orelse std.posix.getenv("SHELL") orelse "/bin/sh";
+        var list = std.array_list.Managed([]const u8).init(self.allocator);
+
+        list.append(shell) catch return null;
+
+        if (params.args) |args| {
+            for (args) |arg| {
+                list.append(arg) catch {
+                    list.deinit();
+                    return null;
+                };
+            }
+        } else {
+            list.append("-i") catch {
+                list.deinit();
+                return null;
+            };
+        }
+        return list;
+    }
+
+    /// Build the success response after session creation.
+    fn buildSpawnResponse(
+        self: *Daemon,
+        id: []const u8,
+        session_id: session_mod.SessionId,
+        params: protocol.SpawnParams,
+        cols: u16,
+        rows: u16,
+    ) protocol.Response {
         const id_str = session_id.toString();
         const id_copy = self.allocator.dupe(u8, &id_str) catch {
             return errorResponse(id, .internal, "Memory allocation failed");
         };
-
-        const name_copy = if (params.name) |n|
-            (self.allocator.dupe(u8, n) catch null)
-        else
-            null;
-        const shell_copy = if (params.shell) |s|
-            (self.allocator.dupe(u8, s) catch null)
-        else
-            null;
+        const name_copy = if (params.name) |n| (self.allocator.dupe(u8, n) catch null) else null;
+        const shell_copy = if (params.shell) |s| (self.allocator.dupe(u8, s) catch null) else null;
 
         return .{
             .id = id,
             .success = true,
-            .result = .{
-                .session_created = .{
-                    .session_id = id_copy,
-                    .message = "Session created",
-                    .name = name_copy,
-                    .shell = shell_copy,
-                    .cols = cols,
-                    .rows = rows,
-                },
-            },
+            .result = .{ .session_created = .{
+                .session_id = id_copy,
+                .message = "Session created",
+                .name = name_copy,
+                .shell = shell_copy,
+                .cols = cols,
+                .rows = rows,
+            } },
         };
     }
 

@@ -286,25 +286,40 @@ pub const SessionManager = struct {
             if (self.names.contains(n)) return error.DuplicateName;
         }
 
-        // Create PTY
+        const session = try self.initSession(command, name, cols, rows, cwd, env);
+        errdefer self.allocator.destroy(session);
+
+        const id = session.id;
+        try self.registerSession(id, session, name);
+
+        // Initialize persistent VT stream, then start reader thread
+        session.initStream();
+        try session.startReader();
+
+        return id;
+    }
+
+    /// Allocate and initialize a session with PTY and terminal.
+    fn initSession(
+        self: *SessionManager,
+        command: []const []const u8,
+        name: ?[]const u8,
+        cols: u16,
+        rows: u16,
+        cwd: ?[]const u8,
+        env: ?[]const []const u8,
+    ) !*Session {
         var pty = try Pty.open(rows, cols);
         errdefer pty.close();
 
-        // Spawn process
         try pty.spawn(self.allocator, command, cwd, env);
-
-        // Set non-blocking for async reads
         try pty.setNonBlocking(true);
 
-        // Create terminal
         var terminal = try Terminal.init(self.allocator, .{ .cols = cols, .rows = rows });
         errdefer terminal.deinit();
 
-        // Allocate session
         const session = try self.allocator.create(Session);
         errdefer self.allocator.destroy(session);
-
-        const id = SessionId.generate();
 
         const session_name = if (name) |n| try self.allocator.dupe(u8, n) else null;
         errdefer if (session_name) |n| self.allocator.free(n);
@@ -312,7 +327,7 @@ pub const SessionManager = struct {
         errdefer self.allocator.free(session_command);
 
         session.* = .{
-            .id = id,
+            .id = SessionId.generate(),
             .name = session_name,
             .command = session_command,
             .created_at = std.time.timestamp(),
@@ -320,7 +335,11 @@ pub const SessionManager = struct {
             .pty = pty,
             .allocator = self.allocator,
         };
+        return session;
+    }
 
+    /// Register a session in the sessions and names maps.
+    fn registerSession(self: *SessionManager, id: SessionId, session: *Session, name: ?[]const u8) !void {
         try self.sessions.put(id, session);
         errdefer _ = self.sessions.remove(id);
 
@@ -338,12 +357,6 @@ pub const SessionManager = struct {
         const prev_last = self.last_session;
         self.last_session = id;
         errdefer self.last_session = prev_last;
-
-        // Initialize persistent VT stream, then start reader thread
-        session.initStream();
-        try session.startReader();
-
-        return id;
     }
 
     /// Resolve a session by identifier.

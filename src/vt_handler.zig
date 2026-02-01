@@ -55,7 +55,7 @@ pub const Handler = struct {
             .request_mode => try self.requestMode(value.mode),
             .request_mode_unknown => try self.requestModeUnknown(value.mode, value.ansi),
 
-            // Terminal state modifications
+            // Text output and cursor movement
             .print => try self.terminal.print(value.cp),
             .print_repeat => try self.terminal.printRepeat(value),
             .backspace => self.terminal.backspace(),
@@ -82,19 +82,11 @@ pub const Handler = struct {
                 self.terminal.screens.active.cursor.y + 1 +| value.value,
                 self.terminal.screens.active.cursor.x + 1,
             ),
-            .cursor_style => {
-                const blink = switch (value) {
-                    .default, .steady_block, .steady_bar, .steady_underline => false,
-                    .blinking_block, .blinking_bar, .blinking_underline => true,
-                };
-                const style: ghostty_vt.CursorStyle = switch (value) {
-                    .default, .blinking_block, .steady_block => .block,
-                    .blinking_bar, .steady_bar => .bar,
-                    .blinking_underline, .steady_underline => .underline,
-                };
-                self.terminal.modes.set(.cursor_blinking, blink);
-                self.terminal.screens.active.cursor.cursor_style = style;
-            },
+            .cursor_style => self.handleCursorStyle(value),
+            .save_cursor => self.terminal.saveCursor(),
+            .restore_cursor => try self.terminal.restoreCursor(),
+
+            // Erase and edit operations
             .erase_display_below => self.terminal.eraseDisplay(.below, value),
             .erase_display_above => self.terminal.eraseDisplay(.above, value),
             .erase_display_complete => self.terminal.eraseDisplay(.complete, value),
@@ -111,20 +103,10 @@ pub const Handler = struct {
             .delete_lines => self.terminal.deleteLines(value),
             .scroll_up => self.terminal.scrollUp(value),
             .scroll_down => self.terminal.scrollDown(value),
-            .horizontal_tab => {
-                for (0..value) |_| {
-                    const x = self.terminal.screens.active.cursor.x;
-                    try self.terminal.horizontalTab();
-                    if (x == self.terminal.screens.active.cursor.x) break;
-                }
-            },
-            .horizontal_tab_back => {
-                for (0..value) |_| {
-                    const x = self.terminal.screens.active.cursor.x;
-                    try self.terminal.horizontalTabBack();
-                    if (x == self.terminal.screens.active.cursor.x) break;
-                }
-            },
+
+            // Tabs, modes, margins
+            .horizontal_tab => try self.handleHorizontalTab(value),
+            .horizontal_tab_back => try self.handleHorizontalTabBack(value),
             .tab_clear_current => self.terminal.tabClear(.current),
             .tab_clear_all => self.terminal.tabClear(.all),
             .tab_set => self.terminal.tabSet(),
@@ -132,29 +114,15 @@ pub const Handler = struct {
             .set_mode => try self.setMode(value.mode, true),
             .reset_mode => try self.setMode(value.mode, false),
             .save_mode => self.terminal.modes.save(value.mode),
-            .restore_mode => {
-                const v = self.terminal.modes.restore(value.mode);
-                try self.setMode(value.mode, v);
-            },
+            .restore_mode => try self.setMode(value.mode, self.terminal.modes.restore(value.mode)),
             .top_and_bottom_margin => self.terminal.setTopAndBottomMargin(value.top_left, value.bottom_right),
             .left_and_right_margin => self.terminal.setLeftAndRightMargin(value.top_left, value.bottom_right),
-            .left_and_right_margin_ambiguous => {
-                if (self.terminal.modes.get(.enable_left_and_right_margin)) {
-                    self.terminal.setLeftAndRightMargin(0, 0);
-                } else {
-                    self.terminal.saveCursor();
-                }
-            },
-            .save_cursor => self.terminal.saveCursor(),
-            .restore_cursor => try self.terminal.restoreCursor(),
+            .left_and_right_margin_ambiguous => self.handleLeftRightMarginAmbiguous(),
+
+            // Attributes, charsets, keyboard
             .invoke_charset => self.terminal.invokeCharset(value.bank, value.charset, value.locking),
             .configure_charset => self.terminal.configureCharset(value.slot, value.charset),
-            .set_attribute => switch (value) {
-                .unknown => {},
-                else => self.terminal.setAttribute(value) catch |err| {
-                    log.warn("Failed to set attribute: {}", .{err});
-                },
-            },
+            .set_attribute => self.handleSetAttribute(value),
             .protected_mode_off => self.terminal.setProtectedMode(.off),
             .protected_mode_iso => self.terminal.setProtectedMode(.iso),
             .protected_mode_dec => self.terminal.setProtectedMode(.dec),
@@ -164,55 +132,28 @@ pub const Handler = struct {
             .kitty_keyboard_set => self.terminal.screens.active.kitty_keyboard.set(.set, value.flags),
             .kitty_keyboard_set_or => self.terminal.screens.active.kitty_keyboard.set(.@"or", value.flags),
             .kitty_keyboard_set_not => self.terminal.screens.active.kitty_keyboard.set(.not, value.flags),
-            .modify_key_format => {
-                self.terminal.flags.modify_other_keys_2 = false;
-                switch (value) {
-                    .other_keys_numeric => self.terminal.flags.modify_other_keys_2 = true,
-                    else => {},
-                }
-            },
+            .modify_key_format => self.handleModifyKeyFormat(value),
+
+            // Misc terminal state
             .active_status_display => self.terminal.status_display = value,
             .decaln => try self.terminal.decaln(),
             .full_reset => self.terminal.fullReset(),
             .start_hyperlink => try self.terminal.screens.active.startHyperlink(value.uri, value.id),
             .end_hyperlink => self.terminal.screens.active.endHyperlink(),
-            .prompt_start => {
-                self.terminal.screens.active.cursor.page_row.semantic_prompt = .prompt;
-                self.terminal.flags.shell_redraws_prompt = value.redraw;
-            },
+            .prompt_start => self.handlePromptStart(value),
             .prompt_continuation => self.terminal.screens.active.cursor.page_row.semantic_prompt = .prompt_continuation,
             .prompt_end => self.terminal.markSemanticPrompt(.input),
             .end_of_input => self.terminal.markSemanticPrompt(.command),
             .end_of_command => self.terminal.screens.active.cursor.page_row.semantic_prompt = .input,
             .mouse_shape => self.terminal.mouse_shape = value,
+            .size_report => try self.handleSizeReport(value),
 
+            // Ignored actions
             .dcs_hook,
             .dcs_put,
             .dcs_unhook,
-
-            // Ignored actions
             .bell,
             .enquiry,
-            => {},
-            .size_report => {
-                const rows: u16 = @intCast(self.terminal.rows);
-                const cols: u16 = @intCast(self.terminal.cols);
-
-                switch (value) {
-                    .csi_18_t => {
-                        var buf: [64]u8 = undefined;
-                        const msg = try std.fmt.bufPrint(&buf, "\x1b[8;{};{}t", .{ rows, cols });
-                        try self.write(msg);
-                    },
-                    .csi_14_t => {
-                        try self.write("\x1b[4;0;0t");
-                    },
-                    .csi_16_t => {
-                        try self.write("\x1b[6;0;0t");
-                    },
-                    .csi_21_t => {},
-                }
-            },
             .window_title,
             .report_pwd,
             .show_desktop_notification,
@@ -226,6 +167,82 @@ pub const Handler = struct {
             .color_operation,
             .kitty_color_report,
             => {},
+        }
+    }
+
+    fn handleCursorStyle(self: *Handler, value: anytype) void {
+        const blink = switch (value) {
+            .default, .steady_block, .steady_bar, .steady_underline => false,
+            .blinking_block, .blinking_bar, .blinking_underline => true,
+        };
+        const style: ghostty_vt.CursorStyle = switch (value) {
+            .default, .blinking_block, .steady_block => .block,
+            .blinking_bar, .steady_bar => .bar,
+            .blinking_underline, .steady_underline => .underline,
+        };
+        self.terminal.modes.set(.cursor_blinking, blink);
+        self.terminal.screens.active.cursor.cursor_style = style;
+    }
+
+    fn handleHorizontalTab(self: *Handler, count: anytype) !void {
+        for (0..count) |_| {
+            const x = self.terminal.screens.active.cursor.x;
+            try self.terminal.horizontalTab();
+            if (x == self.terminal.screens.active.cursor.x) break;
+        }
+    }
+
+    fn handleHorizontalTabBack(self: *Handler, count: anytype) !void {
+        for (0..count) |_| {
+            const x = self.terminal.screens.active.cursor.x;
+            try self.terminal.horizontalTabBack();
+            if (x == self.terminal.screens.active.cursor.x) break;
+        }
+    }
+
+    fn handleLeftRightMarginAmbiguous(self: *Handler) void {
+        if (self.terminal.modes.get(.enable_left_and_right_margin)) {
+            self.terminal.setLeftAndRightMargin(0, 0);
+        } else {
+            self.terminal.saveCursor();
+        }
+    }
+
+    fn handleSetAttribute(self: *Handler, value: anytype) void {
+        switch (value) {
+            .unknown => {},
+            else => self.terminal.setAttribute(value) catch |err| {
+                log.warn("Failed to set attribute: {}", .{err});
+            },
+        }
+    }
+
+    fn handleModifyKeyFormat(self: *Handler, value: anytype) void {
+        self.terminal.flags.modify_other_keys_2 = false;
+        switch (value) {
+            .other_keys_numeric => self.terminal.flags.modify_other_keys_2 = true,
+            else => {},
+        }
+    }
+
+    fn handlePromptStart(self: *Handler, value: anytype) void {
+        self.terminal.screens.active.cursor.page_row.semantic_prompt = .prompt;
+        self.terminal.flags.shell_redraws_prompt = value.redraw;
+    }
+
+    fn handleSizeReport(self: *Handler, value: anytype) !void {
+        const rows: u16 = @intCast(self.terminal.rows);
+        const cols: u16 = @intCast(self.terminal.cols);
+
+        switch (value) {
+            .csi_18_t => {
+                var buf: [64]u8 = undefined;
+                const msg = try std.fmt.bufPrint(&buf, "\x1b[8;{};{}t", .{ rows, cols });
+                try self.write(msg);
+            },
+            .csi_14_t => try self.write("\x1b[4;0;0t"),
+            .csi_16_t => try self.write("\x1b[6;0;0t"),
+            .csi_21_t => {},
         }
     }
 
@@ -315,76 +332,29 @@ pub const Handler = struct {
         self.terminal.modes.set(mode, enabled);
 
         switch (mode) {
-            .autorepeat,
-            .reverse_colors,
-            => {},
-
+            .autorepeat, .reverse_colors => {},
             .origin => self.terminal.setCursorPos(1, 1),
-
             .enable_left_and_right_margin => if (!enabled) {
                 self.terminal.scrolling_region.left = 0;
                 self.terminal.scrolling_region.right = self.terminal.cols - 1;
             },
-
             .alt_screen_legacy => try self.terminal.switchScreenMode(.@"47", enabled),
             .alt_screen => try self.terminal.switchScreenMode(.@"1047", enabled),
             .alt_screen_save_cursor_clear_enter => try self.terminal.switchScreenMode(.@"1049", enabled),
-
-            .save_cursor => if (enabled) {
-                self.terminal.saveCursor();
-            } else {
-                try self.terminal.restoreCursor();
-            },
-
+            .save_cursor => if (enabled) self.terminal.saveCursor() else try self.terminal.restoreCursor(),
             .enable_mode_3 => {},
-
             .@"132_column" => try self.terminal.deccolm(
                 self.terminal.screens.active.alloc,
                 if (enabled) .@"132_cols" else .@"80_cols",
             ),
+            .synchronized_output, .linefeed, .focus_event => {},
+            .in_band_size_reports => if (enabled) try self.reportInBandSize(),
 
-            .synchronized_output,
-            .linefeed,
-            .focus_event,
-            => {},
-            .in_band_size_reports => if (enabled) {
-                var buf: [64]u8 = undefined;
-                const report = std.fmt.bufPrint(&buf, "\x1b[48;{};{};0;0t", .{
-                    self.terminal.rows,
-                    self.terminal.cols,
-                }) catch return;
-                try self.write(report);
-            },
-
-            .mouse_event_x10 => {
-                if (enabled) {
-                    self.terminal.flags.mouse_event = .x10;
-                } else {
-                    self.terminal.flags.mouse_event = .none;
-                }
-            },
-            .mouse_event_normal => {
-                if (enabled) {
-                    self.terminal.flags.mouse_event = .normal;
-                } else {
-                    self.terminal.flags.mouse_event = .none;
-                }
-            },
-            .mouse_event_button => {
-                if (enabled) {
-                    self.terminal.flags.mouse_event = .button;
-                } else {
-                    self.terminal.flags.mouse_event = .none;
-                }
-            },
-            .mouse_event_any => {
-                if (enabled) {
-                    self.terminal.flags.mouse_event = .any;
-                } else {
-                    self.terminal.flags.mouse_event = .none;
-                }
-            },
-
+            // Mouse events and formats
+            .mouse_event_x10 => self.terminal.flags.mouse_event = if (enabled) .x10 else .none,
+            .mouse_event_normal => self.terminal.flags.mouse_event = if (enabled) .normal else .none,
+            .mouse_event_button => self.terminal.flags.mouse_event = if (enabled) .button else .none,
+            .mouse_event_any => self.terminal.flags.mouse_event = if (enabled) .any else .none,
             .mouse_format_utf8 => self.terminal.flags.mouse_format = if (enabled) .utf8 else .x10,
             .mouse_format_sgr => self.terminal.flags.mouse_format = if (enabled) .sgr else .x10,
             .mouse_format_urxvt => self.terminal.flags.mouse_format = if (enabled) .urxvt else .x10,
@@ -392,6 +362,15 @@ pub const Handler = struct {
 
             else => {},
         }
+    }
+
+    fn reportInBandSize(self: *Handler) !void {
+        var buf: [64]u8 = undefined;
+        const report = std.fmt.bufPrint(&buf, "\x1b[48;{};{};0;0t", .{
+            self.terminal.rows,
+            self.terminal.cols,
+        }) catch return;
+        try self.write(report);
     }
 };
 

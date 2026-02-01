@@ -722,146 +722,145 @@ fn printResponse(response: protocol.Response) !void {
 
     if (response.result) |result| {
         switch (result) {
-            .session_created => |sc| {
-                try stdout.print("Session created: {s}\n", .{sc.session_id});
-            },
-            .screenshot => |ss| {
-                try stdout.writeAll(ss.content);
-            },
-            .screenshot_begin,
-            .screenshot_chunk,
-            .screenshot_end,
-            => {},
-            .session_detail => |d| {
-                try stdout.print("Session: {s}\n", .{d.id});
-                if (d.name) |name| {
-                    try stdout.print("  Name:    {s}\n", .{name});
-                }
-                try stdout.print("  Command: {s}\n", .{d.command});
-                try stdout.print("  Size:    {d}x{d}\n", .{ d.cols, d.rows });
-                try stdout.print("  Cursor:  ({d},{d})\n", .{ d.cursor.row, d.cursor.col });
-                try stdout.print("  Alive:   {}\n", .{d.alive});
-                if (d.pid) |pid| {
-                    try stdout.print("  PID:     {d}\n", .{pid});
-                }
-                if (d.exit_code) |code| {
-                    try stdout.print("  Exit:    {d}\n", .{code});
-                }
-            },
-            .sessions => |sessions| {
-                if (sessions.len == 0) {
-                    try stdout.print("No active sessions\n", .{});
-                } else {
-                    try stdout.print("Active sessions:\n", .{});
-                    for (sessions) |s| {
-                        if (s.name) |name| {
-                            try stdout.print("  {s} ({s}): {s} [{d}x{d}]\n", .{
-                                name, s.id, s.command, s.cols, s.rows,
-                            });
-                        } else {
-                            try stdout.print("  {s}: {s} [{d}x{d}]\n", .{
-                                s.id, s.command, s.cols, s.rows,
-                            });
-                        }
-                    }
-                }
-            },
-            .wait => |w| {
-                if (w.found) {
-                    try stdout.print("Pattern found in {d}ms\n", .{w.elapsed_ms});
-                } else {
-                    try stdout.print("Pattern not found\n", .{});
-                }
+            .session_created => |sc| try stdout.print("Session created: {s}\n", .{sc.session_id}),
+            .screenshot => |ss| try stdout.writeAll(ss.content),
+            .screenshot_begin, .screenshot_chunk, .screenshot_end => {},
+            .session_detail => |d| try printSessionDetail(stdout, d),
+            .sessions => |sessions| try printSessionList(stdout, sessions),
+            .wait => |w| if (w.found) {
+                try stdout.print("Pattern found in {d}ms\n", .{w.elapsed_ms});
+            } else {
+                try stdout.print("Pattern not found\n", .{});
             },
             .event => {}, // Events are handled by printWatchEvent
-            .ok => |msg| {
-                try stdout.print("{s}\n", .{msg});
-            },
+            .ok => |msg| try stdout.print("{s}\n", .{msg}),
         }
     }
 
     try stdout.flush();
 }
 
+fn printSessionDetail(stdout: anytype, d: protocol.SessionDetail) !void {
+    try stdout.print("Session: {s}\n", .{d.id});
+    if (d.name) |name| {
+        try stdout.print("  Name:    {s}\n", .{name});
+    }
+    try stdout.print("  Command: {s}\n", .{d.command});
+    try stdout.print("  Size:    {d}x{d}\n", .{ d.cols, d.rows });
+    try stdout.print("  Cursor:  ({d},{d})\n", .{ d.cursor.row, d.cursor.col });
+    try stdout.print("  Alive:   {}\n", .{d.alive});
+    if (d.pid) |pid| {
+        try stdout.print("  PID:     {d}\n", .{pid});
+    }
+    if (d.exit_code) |code| {
+        try stdout.print("  Exit:    {d}\n", .{code});
+    }
+}
+
+fn printSessionList(stdout: anytype, sessions: []const protocol.SessionInfo) !void {
+    if (sessions.len == 0) {
+        try stdout.print("No active sessions\n", .{});
+        return;
+    }
+    try stdout.print("Active sessions:\n", .{});
+    for (sessions) |s| {
+        if (s.name) |name| {
+            try stdout.print("  {s} ({s}): {s} [{d}x{d}]\n", .{
+                name, s.id, s.command, s.cols, s.rows,
+            });
+        } else {
+            try stdout.print("  {s}: {s} [{d}x{d}]\n", .{
+                s.id, s.command, s.cols, s.rows,
+            });
+        }
+    }
+}
+
 fn printUsage() !void {
     var buf: [4096]u8 = undefined;
     var stdout_writer = std.fs.File.stdout().writer(&buf);
     const stdout = &stdout_writer.interface;
-    try stdout.writeAll(
-        \\Bootty: Terminal Automation CLI for AI Agents
-        \\
-        \\Usage: bootty [--json] <command> [options]
-        \\
-        \\Global flags:
-        \\  --json, -j               Output raw JSON responses
-        \\  --version, -V            Print version and exit
-        \\  --help, -h               Print this help message
-        \\
-        \\Commands:
-        \\  spawn [shell] [args...]  Create a new terminal session
-        \\    --name, -n <name>      Session name (default: auto-generated)
-        \\    --cols, -c <cols>      Terminal width (default: 80)
-        \\    --rows, -r <rows>      Terminal height (default: 24)
-        \\    --cwd, -d <path>       Working directory
-        \\    --env <KEY=VALUE>      Set environment variable (repeatable)
-        \\
-        \\  type <text>              Send text to terminal
-        \\    --session, -s <id>     Target session (default: first session)
-        \\    --paste, -p            Wrap in bracketed paste sequences
-        \\    --stdin                Read text from stdin
-        \\
-        \\  key <key>...             Send key presses (e.g., Enter, Ctrl+C, Up)
-        \\    --session, -s <id>     Target session
-        \\
-        \\  screenshot               Capture terminal screen
-        \\    --session, -s <id>     Target session
-        \\    --format, -f <fmt>     Output format: text, vt, html, json (default: text)
-        \\
-        \\  wait <pattern>           Wait for text to appear
-        \\    --session, -s <id>     Target session
-        \\    --regex, -e            Use regex matching
-        \\    --timeout, -t <ms>     Timeout in milliseconds (default: 30000)
-        \\    --row <n>              Only check specific row (0-indexed)
-        \\
-        \\  resize <cols> <rows>     Resize terminal
-        \\    --session, -s <id>     Target session
-        \\
-        \\  click <row> <col>        Click at position
-        \\    --session, -s <id>     Target session
-        \\    --button, -b <btn>     Button: left, right, middle (default: left)
-        \\    --shift                With Shift modifier
-        \\    --ctrl                 With Ctrl modifier
-        \\    --alt                  With Alt modifier
-        \\
-        \\  drag <r1> <c1> <r2> <c2> Drag from (r1,c1) to (r2,c2)
-        \\    --session, -s <id>     Target session
-        \\
-        \\  scroll <up|down> [amount]  Scroll the terminal
-        \\    --session, -s <id>     Target session
-        \\
-        \\  watch [session]           Stream events (output changes, exit)
-        \\    --session, -s <id>     Target session
-        \\
-        \\  signal <signal> [session]  Send signal (e.g., TERM, 15, SIGKILL)
-        \\  info [session]            Show session details
-        \\  kill [session]           Close a session
-        \\  list                     List active sessions
-        \\  shutdown                 Stop the daemon
-        \\
-        \\Examples:
-        \\  bootty spawn bash
-        \\  bootty spawn --name editor vim file.txt
-        \\  bootty type "ls -la"
-        \\  bootty key Enter
-        \\  bootty key Ctrl+C
-        \\  bootty screenshot --format html > output.html
-        \\  bootty wait "Ready" --timeout 5000
-        \\  bootty scroll up 5
-        \\  bootty kill editor
-        \\
-    );
+    try stdout.writeAll(usage_header);
+    try stdout.writeAll(usage_commands);
     try stdout.flush();
 }
+
+const usage_header =
+    \\Bootty: Terminal Automation CLI for AI Agents
+    \\
+    \\Usage: bootty [--json] <command> [options]
+    \\
+    \\Global flags:
+    \\  --json, -j               Output raw JSON responses
+    \\  --version, -V            Print version and exit
+    \\  --help, -h               Print this help message
+    \\
+    \\Commands:
+    \\  spawn [shell] [args...]  Create a new terminal session
+    \\    --name, -n <name>      Session name (default: auto-generated)
+    \\    --cols, -c <cols>      Terminal width (default: 80)
+    \\    --rows, -r <rows>      Terminal height (default: 24)
+    \\    --cwd, -d <path>       Working directory
+    \\    --env <KEY=VALUE>      Set environment variable (repeatable)
+    \\
+    \\  type <text>              Send text to terminal
+    \\    --session, -s <id>     Target session (default: first session)
+    \\    --paste, -p            Wrap in bracketed paste sequences
+    \\    --stdin                Read text from stdin
+    \\
+    \\  key <key>...             Send key presses (e.g., Enter, Ctrl+C, Up)
+    \\    --session, -s <id>     Target session
+    \\
+    \\  screenshot               Capture terminal screen
+    \\    --session, -s <id>     Target session
+    \\    --format, -f <fmt>     Output format: text, vt, html, json (default: text)
+    \\
+    \\  wait <pattern>           Wait for text to appear
+    \\    --session, -s <id>     Target session
+    \\    --regex, -e            Use regex matching
+    \\    --timeout, -t <ms>     Timeout in milliseconds (default: 30000)
+    \\    --row <n>              Only check specific row (0-indexed)
+    \\
+;
+
+const usage_commands =
+    \\  resize <cols> <rows>     Resize terminal
+    \\    --session, -s <id>     Target session
+    \\
+    \\  click <row> <col>        Click at position
+    \\    --session, -s <id>     Target session
+    \\    --button, -b <btn>     Button: left, right, middle (default: left)
+    \\    --shift                With Shift modifier
+    \\    --ctrl                 With Ctrl modifier
+    \\    --alt                  With Alt modifier
+    \\
+    \\  drag <r1> <c1> <r2> <c2> Drag from (r1,c1) to (r2,c2)
+    \\    --session, -s <id>     Target session
+    \\
+    \\  scroll <up|down> [amount]  Scroll the terminal
+    \\    --session, -s <id>     Target session
+    \\
+    \\  watch [session]           Stream events (output changes, exit)
+    \\    --session, -s <id>     Target session
+    \\
+    \\  signal <signal> [session]  Send signal (e.g., TERM, 15, SIGKILL)
+    \\  info [session]            Show session details
+    \\  kill [session]           Close a session
+    \\  list                     List active sessions
+    \\  shutdown                 Stop the daemon
+    \\
+    \\Examples:
+    \\  bootty spawn bash
+    \\  bootty spawn --name editor vim file.txt
+    \\  bootty type "ls -la"
+    \\  bootty key Enter
+    \\  bootty key Ctrl+C
+    \\  bootty screenshot --format html > output.html
+    \\  bootty wait "Ready" --timeout 5000
+    \\  bootty scroll up 5
+    \\  bootty kill editor
+    \\
+;
 
 test {
     _ = @import("client.zig");

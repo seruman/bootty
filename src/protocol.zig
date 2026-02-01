@@ -45,6 +45,10 @@ pub const MouseEvent = struct {
     button: MouseButton,
     row: u16,
     col: u16,
+    /// End position for drag operations. When set, sends press at (row,col)
+    /// and release at (end_row,end_col).
+    end_row: ?u16 = null,
+    end_col: ?u16 = null,
     modifiers: ?Modifiers = null,
 };
 

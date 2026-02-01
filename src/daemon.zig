@@ -447,7 +447,9 @@ pub const Daemon = struct {
         // Scroll events are press-only, all others need a release.
         const is_scroll = mouse.button == .scroll_up or mouse.button == .scroll_down;
         if (!is_scroll) {
-            if (input.encodeMouse(button, mouse.row, mouse.col, false, mods, .sgr, &buf)) |seq| {
+            const rel_row = mouse.end_row orelse mouse.row;
+            const rel_col = mouse.end_col orelse mouse.col;
+            if (input.encodeMouse(button, rel_row, rel_col, false, mods, .sgr, &buf)) |seq| {
                 session.pty.write(seq) catch {
                     return errorResponse(id, .internal, "Failed to write to PTY");
                 };

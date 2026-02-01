@@ -157,6 +157,8 @@ fn dispatchCommand(
         return client.listSessions();
     } else if (std.mem.eql(u8, command, "click")) {
         return handleClick(client, args);
+    } else if (std.mem.eql(u8, command, "drag")) {
+        return handleDrag(client, args);
     } else if (std.mem.eql(u8, command, "scroll")) {
         return handleScroll(client, args);
     } else if (std.mem.eql(u8, command, "shutdown")) {
@@ -478,6 +480,47 @@ fn handleClick(client: *Client, args: []const []const u8) !ParsedResponse {
     });
 }
 
+fn handleDrag(client: *Client, args: []const []const u8) !ParsedResponse {
+    var session: ?[]const u8 = null;
+    var positions: [4]?u16 = .{ null, null, null, null };
+    var pos_idx: usize = 0;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--session") or std.mem.eql(u8, arg, "-s")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            session = args[i];
+        } else if (!std.mem.startsWith(u8, arg, "-")) {
+            if (pos_idx < 4) {
+                positions[pos_idx] = try std.fmt.parseInt(u16, arg, 10);
+                pos_idx += 1;
+            }
+        }
+    }
+
+    if (positions[0] == null or positions[1] == null or
+        positions[2] == null or positions[3] == null)
+    {
+        std.debug.print("Error: Must specify start_row start_col end_row end_col\n", .{});
+        return error.MissingArgument;
+    }
+
+    return client.request(.{
+        .send = .{
+            .session = session,
+            .mouse = .{
+                .button = .left,
+                .row = positions[0].?,
+                .col = positions[1].?,
+                .end_row = positions[2].?,
+                .end_col = positions[3].?,
+            },
+        },
+    });
+}
+
 fn handleScroll(client: *Client, args: []const []const u8) !ParsedResponse {
     var session: ?[]const u8 = null;
     var direction: ?protocol.ScrollDirection = null;
@@ -651,6 +694,9 @@ fn printUsage() !void {
         \\    --shift                With Shift modifier
         \\    --ctrl                 With Ctrl modifier
         \\    --alt                  With Alt modifier
+        \\
+        \\  drag <r1> <c1> <r2> <c2> Drag from (r1,c1) to (r2,c2)
+        \\    --session, -s <id>     Target session
         \\
         \\  scroll <up|down> [amount]  Scroll the terminal
         \\    --session, -s <id>     Target session

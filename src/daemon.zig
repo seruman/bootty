@@ -10,7 +10,6 @@ const Session = session_mod.Session;
 const protocol = @import("protocol.zig");
 const screen_export = @import("export.zig");
 const input = @import("input.zig");
-const ghostty = @import("ghostty-vt");
 const mvzr = @import("mvzr");
 const log = std.log.scoped(.daemon);
 
@@ -24,7 +23,7 @@ pub const Daemon = struct {
     last_activity: i64 = 0,
 
     const idle_timeout_secs = 300; // 5 minutes
-    const max_request_size = 1024 * 1024; // 1 MB
+    const max_request_size = 64 * 1024; // 64 KB
     const client_read_timeout_ms = 5000;
     const max_response_bytes = 512 * 1024; // 512 KB
     const screenshot_chunk_bytes = 64 * 1024;
@@ -32,6 +31,7 @@ pub const Daemon = struct {
 
     pub fn init(allocator: Allocator) !Daemon {
         const socket_path = try getSocketPath(allocator);
+        errdefer allocator.free(socket_path);
         const pid_path = try getPidPath(allocator);
 
         return .{
@@ -64,9 +64,9 @@ pub const Daemon = struct {
 
         // Bind to socket path
         var addr: posix.sockaddr.un = .{ .path = undefined };
-        const path_len = @min(self.socket_path.len, addr.path.len - 1);
-        @memcpy(addr.path[0..path_len], self.socket_path[0..path_len]);
-        addr.path[path_len] = 0;
+        if (self.socket_path.len >= addr.path.len) return error.SocketPathTooLong;
+        @memcpy(addr.path[0..self.socket_path.len], self.socket_path);
+        addr.path[self.socket_path.len] = 0;
 
         try posix.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
         try posix.listen(fd, 10);
@@ -339,6 +339,10 @@ pub const Daemon = struct {
         const cols = params.cols orelse 80;
         const rows = params.rows orelse 24;
 
+        if (cols == 0 or rows == 0) {
+            return errorResponse(id, .invalid_input, "cols and rows must be non-zero");
+        }
+
         const session_id = self.sessions.create(
             command_list.items,
             params.name,
@@ -407,34 +411,44 @@ pub const Daemon = struct {
         }
 
         if (params.mouse) |mouse| {
-            var buf: [32]u8 = undefined;
-            const button: input.MouseButton = switch (mouse.button) {
-                .left => .left,
-                .right => .right,
-                .middle => .middle,
-                .scroll_up => .scroll_up,
-                .scroll_down => .scroll_down,
+            return sendMouseEvent(id, guard.session, mouse);
+        }
+
+        return .{
+            .id = id,
+            .success = true,
+            .result = .{ .ok = "Input sent" },
+        };
+    }
+
+    fn sendMouseEvent(id: []const u8, session: *Session, mouse: protocol.MouseEvent) protocol.Response {
+        var buf: [32]u8 = undefined;
+        const button: input.MouseButton = switch (mouse.button) {
+            .left => .left,
+            .right => .right,
+            .middle => .middle,
+            .scroll_up => .scroll_up,
+            .scroll_down => .scroll_down,
+        };
+
+        const mods: input.Modifiers = if (mouse.modifiers) |m|
+            .{ .shift = m.shift, .ctrl = m.ctrl, .alt = m.alt }
+        else
+            .{};
+
+        if (input.encodeMouse(button, mouse.row, mouse.col, true, mods, .sgr, &buf)) |seq| {
+            session.pty.write(seq) catch {
+                return errorResponse(id, .internal, "Failed to write to PTY");
             };
+        }
 
-            const mods: input.Modifiers = if (mouse.modifiers) |m|
-                .{ .shift = m.shift, .ctrl = m.ctrl, .alt = m.alt }
-            else
-                .{};
-
-            if (input.encodeMouse(button, mouse.row, mouse.col, true, mods, .sgr, &buf)) |seq| {
-                guard.session.pty.write(seq) catch {
+        // Scroll events are press-only, all others need a release.
+        const is_scroll = mouse.button == .scroll_up or mouse.button == .scroll_down;
+        if (!is_scroll) {
+            if (input.encodeMouse(button, mouse.row, mouse.col, false, mods, .sgr, &buf)) |seq| {
+                session.pty.write(seq) catch {
                     return errorResponse(id, .internal, "Failed to write to PTY");
                 };
-            }
-
-            // Scroll events are press-only, all others need a release.
-            const is_scroll = mouse.button == .scroll_up or mouse.button == .scroll_down;
-            if (!is_scroll) {
-                if (input.encodeMouse(button, mouse.row, mouse.col, false, mods, .sgr, &buf)) |seq| {
-                    guard.session.pty.write(seq) catch {
-                        return errorResponse(id, .internal, "Failed to write to PTY");
-                    };
-                }
             }
         }
 
@@ -525,7 +539,8 @@ pub const Daemon = struct {
     }
 
     fn handleWait(self: *Daemon, id: []const u8, params: protocol.WaitParams) protocol.Response {
-        const timeout_ms = params.timeout_ms orelse 30000;
+        const max_timeout_ms: u64 = 300_000; // 5 minutes
+        const timeout_ms = @min(params.timeout_ms orelse 30000, max_timeout_ms);
         const start_time = std.time.milliTimestamp();
         const deadline = start_time + @as(i64, @intCast(timeout_ms));
         var regex: ?mvzr.Regex = null;

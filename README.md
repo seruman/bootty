@@ -5,6 +5,9 @@ Bootty is a terminal automation CLI and daemon that wraps a PTY and a
 ghostty-vt terminal emulator. It exposes a small JSON protocol over a
 Unix socket so other tools can drive TUI apps and capture screen output.
 
+> [!NOTE]
+> This project is built with the help of LLMs.
+
 Quick start
 -----------
 

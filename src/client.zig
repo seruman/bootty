@@ -427,6 +427,28 @@ pub const Client = struct {
         });
     }
 
+    /// Start watching a session. Sends the watch request and reads the
+    /// initial "Watching" response. After this, call readEvent() in a
+    /// loop to receive streaming events.
+    pub fn watch(self: *Client, session: ?[]const u8) !ParsedResponse {
+        return self.request(.{
+            .watch = .{
+                .session = session,
+            },
+        });
+    }
+
+    /// Read the next event from a watch stream. The client must have
+    /// an active connection (from a prior watch() call). Returns null
+    /// when the connection is closed.
+    pub fn readEvent(self: *Client) !?std.json.Parsed(protocol.Response) {
+        const fd = self.fd orelse return null;
+        const line = self.readLine(fd) catch return null;
+        defer self.allocator.free(line);
+        if (line.len == 0) return null;
+        return try protocol.parseResponse(self.allocator, line);
+    }
+
     pub fn sessionInfo(self: *Client, session: ?[]const u8) !ParsedResponse {
         return self.request(.{
             .info = .{

@@ -134,52 +134,27 @@ pub const Daemon = struct {
                 continue;
             };
 
-            // Handle client in same thread (simple blocking approach)
-            self.handleClient(client_fd) catch |err| {
+            // Handle client in same thread (simple blocking approach).
+            // handleClient returns true if the fd was handed off (e.g. to
+            // a watch thread) and should NOT be closed here.
+            const handed_off = self.handleClient(client_fd) catch |err| blk: {
                 std.log.err("Client error: {}", .{err});
+                break :blk false;
             };
 
-            posix.close(client_fd);
+            if (!handed_off) posix.close(client_fd);
         }
     }
 
-    /// Handle a single client connection
-    fn handleClient(self: *Daemon, fd: posix.socket_t) !void {
+    /// Handle a single client connection.
+    /// Returns true if the fd was handed off (watch thread) and should not be closed.
+    fn handleClient(self: *Daemon, fd: posix.socket_t) !bool {
         var buf: [max_request_size]u8 = undefined;
-        var total: usize = 0;
-        const deadline = std.time.milliTimestamp() + client_read_timeout_ms;
-        var poll_fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+        const line = try self.readClientLine(fd, &buf);
+        if (line.len == 0) return false;
 
-        // Read until newline or timeout
-        while (total < buf.len) {
-            const now = std.time.milliTimestamp();
-            if (now >= deadline) {
-                try self.sendErrorResponse(fd, "unknown", .timeout, "Request timeout");
-                return error.ClientTimeout;
-            }
-            const remaining_ms: i32 = @intCast(@max(@as(i64, 1), deadline - now));
-            const ready = try posix.poll(poll_fds[0..], remaining_ms);
-            if (ready == 0) {
-                continue;
-            }
-            const n = try posix.read(fd, buf[total..]);
-            if (n == 0) break;
-            total += n;
-
-            if (std.mem.indexOfScalar(u8, buf[0..total], '\n')) |_| {
-                break;
-            }
-        }
-
-        if (total == 0) return;
-
-        if (std.mem.indexOfScalar(u8, buf[0..total], '\n') == null and total == buf.len) {
-            try self.sendErrorResponse(fd, "unknown", .invalid_input, "Request too large");
-            return error.RequestTooLarge;
-        }
-
-        const line_end = std.mem.indexOfScalar(u8, buf[0..total], '\n') orelse total;
-        const line = buf[0..line_end];
+        // Check if this is a watch command — needs special handling
+        if (self.tryHandleWatch(fd, line)) return true;
 
         var response = self.handleRequest(line);
         defer self.freeResponse(&response);
@@ -189,7 +164,7 @@ pub const Daemon = struct {
                 .screenshot => |screenshot| {
                     if (screenshot.content.len > max_response_bytes) {
                         try self.sendScreenshotStream(fd, response.id, screenshot);
-                        return;
+                        return false;
                     }
                 },
                 else => {},
@@ -197,6 +172,84 @@ pub const Daemon = struct {
         }
 
         try self.sendResponse(fd, response);
+        return false;
+    }
+
+    /// Read a single JSON request line from the client into the provided buffer.
+    fn readClientLine(self: *Daemon, fd: posix.socket_t, buf: *[max_request_size]u8) ![]const u8 {
+        var total: usize = 0;
+        const deadline = std.time.milliTimestamp() + client_read_timeout_ms;
+        var poll_fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+
+        while (total < buf.len) {
+            const now = std.time.milliTimestamp();
+            if (now >= deadline) {
+                try self.sendErrorResponse(fd, "unknown", .timeout, "Request timeout");
+                return error.ClientTimeout;
+            }
+            const remaining_ms: i32 = @intCast(@max(@as(i64, 1), deadline - now));
+            const ready = try posix.poll(poll_fds[0..], remaining_ms);
+            if (ready == 0) continue;
+            const n = try posix.read(fd, buf[total..]);
+            if (n == 0) break;
+            total += n;
+            if (std.mem.indexOfScalar(u8, buf[0..total], '\n')) |_| break;
+        }
+
+        if (total == 0) return "";
+
+        if (std.mem.indexOfScalar(u8, buf[0..total], '\n') == null and total == buf.len) {
+            try self.sendErrorResponse(fd, "unknown", .invalid_input, "Request too large");
+            return error.RequestTooLarge;
+        }
+
+        const line_end = std.mem.indexOfScalar(u8, buf[0..total], '\n') orelse total;
+        return buf[0..line_end];
+    }
+
+    /// Try to parse a watch command and spawn a watch thread.
+    /// Returns true if the fd was handed off to the watch thread.
+    fn tryHandleWatch(self: *Daemon, fd: posix.socket_t, line: []const u8) bool {
+        const parsed = std.json.parseFromSlice(protocol.Request, self.allocator, line, .{
+            .ignore_unknown_fields = true,
+        }) catch return false;
+        defer parsed.deinit();
+
+        const watch_params = switch (parsed.value.command) {
+            .watch => |p| p,
+            else => return false,
+        };
+
+        // Verify session exists before spawning thread
+        var guard = self.sessions.resolve(watch_params.session) catch {
+            self.sendErrorResponse(fd, parsed.value.id, .session_not_found, "Session not found") catch {};
+            return false;
+        };
+        const session_ptr = guard.session;
+        guard.deinit();
+
+        // Send initial "subscribed" response
+        const sub_response: protocol.Response = .{
+            .id = parsed.value.id,
+            .success = true,
+            .result = .{ .ok = "Watching" },
+        };
+        self.sendResponse(fd, sub_response) catch return false;
+
+        // Spawn watch thread — it owns the fd and will close it when done
+        const ctx = self.allocator.create(WatchCtx) catch return false;
+        ctx.* = .{
+            .daemon = self,
+            .fd = fd,
+            .session = session_ptr,
+        };
+
+        _ = std.Thread.spawn(.{}, watchThread, .{ctx}) catch {
+            self.allocator.destroy(ctx);
+            return false;
+        };
+
+        return true;
     }
 
     fn sendResponse(self: *Daemon, fd: posix.socket_t, response: protocol.Response) !void {
@@ -310,6 +363,7 @@ pub const Daemon = struct {
             .kill => |params| self.handleClose(request.id, params),
             .info => |params| self.handleInfo(request.id, params),
             .signal => |params| self.handleSignal(request.id, params),
+            .watch => errorResponse(request.id, .internal, "Watch handled elsewhere"),
             .list => self.handleList(request.id),
             .shutdown => self.handleShutdown(request.id),
         };
@@ -815,6 +869,65 @@ fn resizeTerminal(s: *Session, cols: u16, rows: u16) ResizeResult {
         .in_band_size = s.terminal.inner.modes.get(.in_band_size_reports),
         .already_sized = false,
     };
+}
+
+const WatchCtx = struct {
+    daemon: *Daemon,
+    fd: posix.socket_t,
+    session: *Session,
+};
+
+/// Background thread that streams events to a watch client.
+/// Polls session state every 200ms and sends output/exit events.
+fn watchThread(ctx: *WatchCtx) void {
+    defer {
+        posix.close(ctx.fd);
+        ctx.daemon.allocator.destroy(ctx);
+    }
+
+    var last_hash: u64 = 0;
+    const id = "watch";
+
+    while (ctx.daemon.running.load(.seq_cst) and ctx.session.running.load(.seq_cst)) {
+        std.Thread.sleep(200 * std.time.ns_per_ms);
+
+        // Check for output changes
+        const text = blk: {
+            ctx.session.terminal_mutex.lock();
+            defer ctx.session.terminal_mutex.unlock();
+            break :blk ctx.session.terminal.plainText() catch continue;
+        };
+        defer ctx.daemon.allocator.free(text);
+
+        const hash = std.hash.Wyhash.hash(0, text);
+        if (hash != last_hash) {
+            last_hash = hash;
+            sendWatchEvent(ctx, id, .{
+                .type = .output,
+                .content = text,
+            }) catch return;
+        }
+    }
+
+    // Send exit event
+    const exit_code = ctx.session.pty.exitCode();
+    sendWatchEvent(ctx, id, .{
+        .type = .exit,
+        .exit_code = exit_code,
+    }) catch {};
+}
+
+fn sendWatchEvent(ctx: *WatchCtx, id: []const u8, event: protocol.Event) !void {
+    const response: protocol.Response = .{
+        .id = id,
+        .success = true,
+        .result = .{ .event = event },
+    };
+    const json = protocol.serialize(ctx.daemon.allocator, response) catch return error.SerializeFailed;
+    defer ctx.daemon.allocator.free(json);
+
+    Daemon.writeAll(ctx.fd, json) catch return error.WriteFailed;
+    Daemon.writeAll(ctx.fd, "\n") catch return error.WriteFailed;
 }
 
 /// Extract a single row from newline-delimited terminal text (0-indexed).

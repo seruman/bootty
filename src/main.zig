@@ -111,6 +111,11 @@ fn runClient(
 
     try client.connect();
 
+    // Watch is special: it streams events instead of a single response
+    if (std.mem.eql(u8, command, "watch")) {
+        return runWatch(allocator, &client, args, json_output);
+    }
+
     var parsed = try dispatchCommand(allocator, &client, command, args);
     defer parsed.deinit();
 
@@ -411,6 +416,85 @@ fn handleKill(client: *Client, args: []const []const u8) !ParsedResponse {
     return client.closeSession(session);
 }
 
+fn runWatch(
+    allocator: Allocator,
+    client: *Client,
+    args: []const []const u8,
+    json_output: bool,
+) !void {
+    var session: ?[]const u8 = null;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--session") or std.mem.eql(u8, arg, "-s")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            session = args[i];
+        } else if (!std.mem.startsWith(u8, arg, "-")) {
+            session = arg;
+        }
+    }
+
+    // Send watch request and get initial "Watching" response
+    var sub = try client.watch(session);
+    defer sub.deinit();
+
+    if (!sub.value.success) {
+        if (json_output) {
+            try printJsonResponse(allocator, sub.value);
+        } else {
+            try printResponse(sub.value);
+        }
+        return error.CommandFailed;
+    }
+
+    // Stream events until connection closes
+    while (true) {
+        var event_parsed = try client.readEvent() orelse break;
+        defer event_parsed.deinit();
+
+        if (json_output) {
+            try printJsonResponse(allocator, event_parsed.value);
+        } else {
+            try printWatchEvent(event_parsed.value);
+        }
+
+        // Stop after exit event
+        if (event_parsed.value.result) |result| {
+            if (result == .event and result.event.type == .exit) break;
+        }
+    }
+}
+
+fn printWatchEvent(response: protocol.Response) !void {
+    var buf: [4096]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&buf);
+    const stdout = &stdout_writer.interface;
+
+    if (response.result) |result| {
+        if (result == .event) {
+            const ev = result.event;
+            switch (ev.type) {
+                .output => {
+                    if (ev.content) |content| {
+                        try stdout.writeAll(content);
+                        try stdout.writeAll("\n---\n");
+                    }
+                },
+                .exit => {
+                    if (ev.exit_code) |code| {
+                        try stdout.print("Process exited with code {d}\n", .{code});
+                    } else {
+                        try stdout.print("Process exited\n", .{});
+                    }
+                },
+            }
+        }
+    }
+    try stdout.flush();
+}
+
 fn handleSignal(client: *Client, args: []const []const u8) !ParsedResponse {
     var session: ?[]const u8 = null;
     var signal: ?[]const u8 = null;
@@ -689,6 +773,7 @@ fn printResponse(response: protocol.Response) !void {
                     try stdout.print("Pattern not found\n", .{});
                 }
             },
+            .event => {}, // Events are handled by printWatchEvent
             .ok => |msg| {
                 try stdout.print("{s}\n", .{msg});
             },
@@ -752,6 +837,9 @@ fn printUsage() !void {
         \\    --session, -s <id>     Target session
         \\
         \\  scroll <up|down> [amount]  Scroll the terminal
+        \\    --session, -s <id>     Target session
+        \\
+        \\  watch [session]           Stream events (output changes, exit)
         \\    --session, -s <id>     Target session
         \\
         \\  signal <signal> [session]  Send signal (e.g., TERM, 15, SIGKILL)

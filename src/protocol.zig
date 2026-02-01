@@ -21,6 +21,7 @@ pub const Command = union(enum) {
     kill: CloseParams,
     info: InfoParams,
     signal: SignalParams,
+    watch: WatchParams,
     list: void,
     shutdown: void,
 };
@@ -106,6 +107,21 @@ pub const SignalParams = struct {
     signal: []const u8,
 };
 
+pub const WatchParams = struct {
+    session: ?[]const u8 = null,
+};
+
+pub const EventType = enum {
+    output,
+    exit,
+};
+
+pub const Event = struct {
+    type: EventType,
+    content: ?[]const u8 = null,
+    exit_code: ?u8 = null,
+};
+
 pub const ScrollParams = struct {
     session: ?[]const u8 = null,
     direction: ScrollDirection,
@@ -134,6 +150,7 @@ pub const Result = union(enum) {
     sessions: []const SessionInfo,
     session_detail: SessionDetail,
     wait: WaitResult,
+    event: Event,
     ok: []const u8,
 };
 
@@ -269,6 +286,9 @@ pub fn freeResponse(allocator: Allocator, response: *Response) void {
             },
             .wait => |w| {
                 if (w.matched_text) |mt| allocator.free(mt);
+            },
+            .event => |ev| {
+                if (ev.content) |c| allocator.free(c);
             },
             .ok, .screenshot_begin, .screenshot_end => {},
         }

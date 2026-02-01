@@ -78,9 +78,9 @@ pub const Client = struct {
         const fd = posix.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0) catch return false;
 
         var addr: posix.sockaddr.un = .{ .path = undefined };
-        const path_len = @min(self.socket_path.len, addr.path.len - 1);
-        @memcpy(addr.path[0..path_len], self.socket_path[0..path_len]);
-        addr.path[path_len] = 0;
+        if (self.socket_path.len >= addr.path.len) return false;
+        @memcpy(addr.path[0..self.socket_path.len], self.socket_path);
+        addr.path[self.socket_path.len] = 0;
 
         posix.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un)) catch {
             posix.close(fd);
@@ -176,7 +176,6 @@ pub const Client = struct {
         if (!self.tryConnect()) return error.NotConnected;
         const fd = self.fd orelse return error.NotConnected;
 
-        // Generate request ID
         var id_buf: [8]u8 = undefined;
         std.crypto.random.bytes(&id_buf);
         const hex_chars = "0123456789abcdef";
@@ -186,16 +185,10 @@ pub const Client = struct {
             id_hex[i * 2 + 1] = hex_chars[byte & 0x0f];
         }
 
-        const req: protocol.Request = .{
-            .id = &id_hex,
-            .command = cmd,
-        };
-
-        // Serialize request
+        const req: protocol.Request = .{ .id = &id_hex, .command = cmd };
         const json = try protocol.serialize(self.allocator, req);
         defer self.allocator.free(json);
 
-        // Send request (loop to handle partial writes)
         try writeAll(fd, json);
         try writeAll(fd, "\n");
 
@@ -205,59 +198,7 @@ pub const Client = struct {
         var parsed = try protocol.parseResponse(self.allocator, first_line);
         if (parsed.value.result) |result| {
             if (result == .screenshot_begin) {
-                const begin = result.screenshot_begin;
-                const id_copy = try self.allocator.dupe(u8, parsed.value.id);
-                parsed.deinit();
-
-                var content = std.array_list.Managed(u8).init(self.allocator);
-                errdefer content.deinit();
-                var chunk_count: u32 = 0;
-
-                while (true) {
-                    const line = try self.readLine(fd);
-                    defer self.allocator.free(line);
-
-                    var part = try protocol.parseResponse(self.allocator, line);
-                    defer part.deinit();
-
-                    if (part.value.result) |part_result| {
-                        switch (part_result) {
-                            .screenshot_chunk => |chunk| {
-                                try content.appendSlice(chunk.data);
-                                chunk_count += 1;
-                            },
-                            .screenshot_end => |end| {
-                                if (end.chunks != chunk_count or end.total_bytes != content.items.len) {
-                                    return error.StreamMismatch;
-                                }
-                                break;
-                            },
-                            else => return error.UnexpectedResponse,
-                        }
-                    } else {
-                        return error.UnexpectedResponse;
-                    }
-                }
-
-                const final_screenshot: protocol.Screenshot = .{
-                    .format = begin.format,
-                    .cols = begin.cols,
-                    .rows = begin.rows,
-                    .cursor = begin.cursor,
-                    .content = try content.toOwnedSlice(),
-                };
-
-                return .{
-                    .value = .{
-                        .id = id_copy,
-                        .success = true,
-                        .result = .{ .screenshot = final_screenshot },
-                        .@"error" = null,
-                    },
-                    .allocator = self.allocator,
-                    .parsed = null,
-                    .owns_id = true,
-                };
+                return self.reassembleScreenshot(fd, &parsed);
             }
         }
 
@@ -266,6 +207,61 @@ pub const Client = struct {
             .allocator = self.allocator,
             .parsed = parsed,
             .owns_id = false,
+        };
+    }
+
+    /// Reassemble a streamed screenshot from begin/chunk/end messages.
+    fn reassembleScreenshot(self: *Client, fd: posix.socket_t, parsed: *std.json.Parsed(protocol.Response)) !ParsedResponse {
+        const begin = parsed.value.result.?.screenshot_begin;
+        const id_copy = try self.allocator.dupe(u8, parsed.value.id);
+        parsed.deinit();
+
+        var content = std.array_list.Managed(u8).init(self.allocator);
+        errdefer content.deinit();
+        var chunk_count: u32 = 0;
+
+        while (true) {
+            const line = try self.readLine(fd);
+            defer self.allocator.free(line);
+
+            var part = try protocol.parseResponse(self.allocator, line);
+            defer part.deinit();
+
+            if (part.value.result) |part_result| {
+                switch (part_result) {
+                    .screenshot_chunk => |chunk| {
+                        try content.appendSlice(chunk.data);
+                        chunk_count += 1;
+                    },
+                    .screenshot_end => |end| {
+                        if (end.chunks != chunk_count or end.total_bytes != content.items.len) {
+                            return error.StreamMismatch;
+                        }
+                        break;
+                    },
+                    else => return error.UnexpectedResponse,
+                }
+            } else {
+                return error.UnexpectedResponse;
+            }
+        }
+
+        return .{
+            .value = .{
+                .id = id_copy,
+                .success = true,
+                .result = .{ .screenshot = .{
+                    .format = begin.format,
+                    .cols = begin.cols,
+                    .rows = begin.rows,
+                    .cursor = begin.cursor,
+                    .content = try content.toOwnedSlice(),
+                } },
+                .@"error" = null,
+            },
+            .allocator = self.allocator,
+            .parsed = null,
+            .owns_id = true,
         };
     }
 

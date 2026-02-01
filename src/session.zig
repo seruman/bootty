@@ -74,84 +74,75 @@ pub const Session = struct {
         std.log.info("readThread started for session", .{});
 
         var buffer: [4096]u8 = undefined;
-
         var poll_fds = [_]std.posix.pollfd{
             .{ .fd = self.pty.master_fd, .events = std.posix.POLL.IN, .revents = 0 },
         };
 
         var poll_count: u64 = 0;
         while (self.running.load(.seq_cst)) {
-            // Poll for data (100ms timeout)
             const poll_result = std.posix.poll(&poll_fds, 100) catch |err| {
                 std.log.err("readThread poll error: {} — RESTARTING poll", .{err});
                 continue;
             };
-
             poll_count += 1;
 
             if (poll_result == 0) {
-                // Timeout — log heartbeat every ~5s (50 timeouts × 100ms)
                 if (poll_count % 50 == 0) {
                     std.log.info("readThread heartbeat: alive, poll_count={}, fd={}", .{ poll_count, poll_fds[0].fd });
                 }
                 continue;
             }
 
-            // Check for POLLERR/POLLNVAL (fatal errors)
-            if (poll_fds[0].revents & std.posix.POLL.ERR != 0 or
-                poll_fds[0].revents & std.posix.POLL.NVAL != 0)
-            {
-                std.log.info("readThread exiting: poll returned ERR/NVAL (revents=0x{x})", .{poll_fds[0].revents});
-                self.running.store(false, .seq_cst);
-                break;
-            }
-
-            // Check for POLLHUP (process closed)
-            if (poll_fds[0].revents & std.posix.POLL.HUP != 0) {
-                std.log.info("readThread exiting: POLLHUP (child process closed)", .{});
-                self.running.store(false, .seq_cst);
-                break;
-            }
-
-            // Check for POLLIN (data available)
-            if (poll_fds[0].revents & std.posix.POLL.IN == 0) {
-                continue;
-            }
-
-            // Drain PTY buffer — single reader, persistent stream
-            while (true) {
-                const n = self.pty.read(&buffer) catch |err| {
-                    if (err == error.WouldBlock) break;
-                    std.log.err("readThread read error: {}", .{err});
-                    self.running.store(false, .seq_cst);
-                    break;
-                };
-                if (n == 0) {
-                    std.log.info("readThread exiting: read returned 0 (EOF)", .{});
-                    self.running.store(false, .seq_cst);
-                    break;
-                }
-
-                std.log.info("PTY read {} bytes", .{n});
-
-                // Feed data through the persistent stream under lock
-                {
-                    self.terminal_mutex.lock();
-                    defer self.terminal_mutex.unlock();
-
-                    self.vt_stream.?.nextSlice(buffer[0..n]) catch |err| {
-                        std.log.err("VT parse error: {}", .{err});
-                    };
-                }
-
-                std.log.debug("PTY processed, cursor at: ({},{})", .{
-                    self.terminal.inner.screens.active.cursor.y,
-                    self.terminal.inner.screens.active.cursor.x,
-                });
-            }
+            if (!self.handlePollEvents(poll_fds[0].revents)) break;
+            self.drainPty(&buffer);
         }
 
         std.log.info("readThread exiting: running flag cleared", .{});
+    }
+
+    /// Check poll revents for fatal conditions. Returns false if thread should exit.
+    fn handlePollEvents(self: *Session, revents: i16) bool {
+        if (revents & std.posix.POLL.ERR != 0 or revents & std.posix.POLL.NVAL != 0) {
+            std.log.info("readThread exiting: poll returned ERR/NVAL (revents=0x{x})", .{revents});
+            self.running.store(false, .seq_cst);
+            return false;
+        }
+        if (revents & std.posix.POLL.HUP != 0) {
+            std.log.info("readThread exiting: POLLHUP (child process closed)", .{});
+            self.running.store(false, .seq_cst);
+            return false;
+        }
+        return true;
+    }
+
+    /// Drain all available PTY data and feed it through the VT parser.
+    fn drainPty(self: *Session, buffer: *[4096]u8) void {
+        while (true) {
+            const n = self.pty.read(buffer) catch |err| {
+                if (err == error.WouldBlock) break;
+                std.log.err("readThread read error: {}", .{err});
+                self.running.store(false, .seq_cst);
+                break;
+            };
+            if (n == 0) {
+                std.log.info("readThread exiting: read returned 0 (EOF)", .{});
+                self.running.store(false, .seq_cst);
+                break;
+            }
+
+            std.log.info("PTY read {} bytes", .{n});
+            {
+                self.terminal_mutex.lock();
+                defer self.terminal_mutex.unlock();
+                self.vt_stream.?.nextSlice(buffer[0..n]) catch |err| {
+                    std.log.err("VT parse error: {}", .{err});
+                };
+            }
+            std.log.debug("PTY processed, cursor at: ({},{})", .{
+                self.terminal.inner.screens.active.cursor.y,
+                self.terminal.inner.screens.active.cursor.x,
+            });
+        }
     }
 };
 
@@ -314,10 +305,15 @@ pub const SessionManager = struct {
 
         const id = SessionId.generate();
 
+        const session_name = if (name) |n| try self.allocator.dupe(u8, n) else null;
+        errdefer if (session_name) |n| self.allocator.free(n);
+        const session_command = try std.mem.join(self.allocator, " ", command);
+        errdefer self.allocator.free(session_command);
+
         session.* = .{
             .id = id,
-            .name = if (name) |n| try self.allocator.dupe(u8, n) else null,
-            .command = try std.mem.join(self.allocator, " ", command),
+            .name = session_name,
+            .command = session_command,
             .created_at = std.time.timestamp(),
             .terminal = terminal,
             .pty = pty,
@@ -325,11 +321,22 @@ pub const SessionManager = struct {
         };
 
         try self.sessions.put(id, session);
-        if (name) |n| {
-            try self.names.put(try self.allocator.dupe(u8, n), id);
-        }
+        errdefer _ = self.sessions.remove(id);
 
+        if (name) |n| {
+            const name_key = try self.allocator.dupe(u8, n);
+            errdefer self.allocator.free(name_key);
+            try self.names.put(name_key, id);
+        }
+        errdefer if (name) |n| {
+            if (self.names.fetchRemove(n)) |kv| {
+                self.allocator.free(kv.key);
+            }
+        };
+
+        const prev_last = self.last_session;
         self.last_session = id;
+        errdefer self.last_session = prev_last;
 
         // Initialize persistent VT stream, then start reader thread
         session.initStream();
@@ -383,13 +390,6 @@ pub const SessionManager = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         return self.sessions.count();
-    }
-
-    /// Get session by ID
-    pub fn get(self: *SessionManager, id: SessionId) ?*Session {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        return self.sessions.get(id);
     }
 
     /// Close a session

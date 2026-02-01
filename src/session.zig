@@ -270,6 +270,7 @@ pub const SessionManager = struct {
         cols: u16,
         rows: u16,
         cwd: ?[]const u8,
+        env: ?[]const []const u8,
     ) !SessionId {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -290,7 +291,7 @@ pub const SessionManager = struct {
         errdefer pty.close();
 
         // Spawn process
-        try pty.spawn(self.allocator, command, cwd);
+        try pty.spawn(self.allocator, command, cwd, env);
 
         // Set non-blocking for async reads
         try pty.setNonBlocking(true);

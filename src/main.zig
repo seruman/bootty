@@ -178,6 +178,8 @@ fn handleSpawn(allocator: Allocator, client: *Client, args: []const []const u8) 
     var cwd: ?[]const u8 = null;
     var cmd_args: ?[]const []const u8 = null;
     defer if (cmd_args) |ca| allocator.free(ca);
+    var env_list = std.array_list.Managed([]const u8).init(allocator);
+    defer env_list.deinit();
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -199,6 +201,10 @@ fn handleSpawn(allocator: Allocator, client: *Client, args: []const []const u8) 
             i += 1;
             if (i >= args.len) return error.MissingArgument;
             cwd = args[i];
+        } else if (std.mem.eql(u8, arg, "--env")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            try env_list.append(args[i]);
         } else if (!std.mem.startsWith(u8, arg, "-")) {
             // First non-flag is shell, rest are args
             shell = arg;
@@ -209,7 +215,8 @@ fn handleSpawn(allocator: Allocator, client: *Client, args: []const []const u8) 
         }
     }
 
-    return client.spawn(shell, cmd_args, name, cols, rows, cwd);
+    const env: ?[]const []const u8 = if (env_list.items.len > 0) env_list.items else null;
+    return client.spawn(shell, cmd_args, name, cols, rows, cwd, env);
 }
 
 fn handleType(client: *Client, args: []const []const u8) !ParsedResponse {
@@ -685,6 +692,7 @@ fn printUsage() !void {
         \\    --cols, -c <cols>      Terminal width (default: 80)
         \\    --rows, -r <rows>      Terminal height (default: 24)
         \\    --cwd, -d <path>       Working directory
+        \\    --env <KEY=VALUE>      Set environment variable (repeatable)
         \\
         \\  type <text>              Send text to terminal
         \\    --session, -s <id>     Target session (default: first session)

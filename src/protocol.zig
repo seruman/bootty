@@ -32,6 +32,7 @@ pub const SpawnParams = struct {
     rows: ?u16 = null,
     cwd: ?[]const u8 = null,
     name: ?[]const u8 = null,
+    env: ?[]const []const u8 = null,
 };
 
 pub const SendParams = struct {

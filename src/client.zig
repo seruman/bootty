@@ -304,6 +304,7 @@ pub const Client = struct {
         cols: ?u16,
         rows: ?u16,
         cwd: ?[]const u8,
+        env: ?[]const []const u8,
     ) !ParsedResponse {
         return self.request(.{
             .spawn = .{
@@ -313,6 +314,7 @@ pub const Client = struct {
                 .cols = cols,
                 .rows = rows,
                 .cwd = cwd,
+                .env = env,
             },
         });
     }
@@ -483,7 +485,7 @@ test "e2e spawn wait shutdown" {
     defer client.deinit();
     try client.connect();
 
-    var spawn_resp = try client.spawn("/bin/sh", &[_][]const u8{ "-c", "printf ready; sleep 10" }, null, null, null, null);
+    var spawn_resp = try client.spawn("/bin/sh", &[_][]const u8{ "-c", "printf ready; sleep 10" }, null, null, null, null, null);
     defer spawn_resp.deinit();
 
     const session_id = spawn_resp.value.result.?.session_created.session_id;
@@ -538,7 +540,7 @@ test "e2e click sends press and release" {
 
     // cat -v makes escape chars visible (ESC -> ^[) so we can assert
     // on the SGR mouse sequences in the screenshot.
-    var spawn_resp = try client_inst.spawn("/bin/sh", &[_][]const u8{ "-c", "cat -v" }, null, null, null, null);
+    var spawn_resp = try client_inst.spawn("/bin/sh", &[_][]const u8{ "-c", "cat -v" }, null, null, null, null, null);
     defer spawn_resp.deinit();
 
     const session_id = spawn_resp.value.result.?.session_created.session_id;
@@ -611,7 +613,7 @@ test "e2e scroll sends events" {
     defer client_inst.deinit();
     try client_inst.connect();
 
-    var spawn_resp = try client_inst.spawn("/bin/sh", &[_][]const u8{ "-c", "cat -v" }, null, null, null, null);
+    var spawn_resp = try client_inst.spawn("/bin/sh", &[_][]const u8{ "-c", "cat -v" }, null, null, null, null, null);
     defer spawn_resp.deinit();
 
     const session_id = spawn_resp.value.result.?.session_created.session_id;

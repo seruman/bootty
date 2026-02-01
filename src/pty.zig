@@ -113,7 +113,7 @@ pub const Pty = struct {
     }
 
     /// Spawn a command in this PTY
-    pub fn spawn(self: *Pty, allocator: Allocator, argv: []const []const u8, cwd: ?[]const u8) !void {
+    pub fn spawn(self: *Pty, allocator: Allocator, argv: []const []const u8, cwd: ?[]const u8, extra_env: ?[]const []const u8) !void {
         if (argv.len == 0) return error.ExecFailed;
         if (argv.len > 63) return error.ExecFailed;
 
@@ -127,26 +127,34 @@ pub const Pty = struct {
         }
         argv_z[argv.len] = null;
 
-        // Also prepare cwd if specified
+        // Prepare null-terminated cwd
         var cwd_z: ?[:0]const u8 = null;
         if (cwd) |dir| {
             cwd_z = allocator.dupeZ(u8, dir) catch return error.ExecFailed;
         }
 
+        // Prepare null-terminated extra env entries
+        var env_z: [64]?[*:0]const u8 = undefined;
+        var env_bufs: [64][:0]const u8 = undefined;
+        const env_count = if (extra_env) |env| blk: {
+            if (env.len > 64) return error.ExecFailed;
+            for (env, 0..) |entry, i| {
+                env_bufs[i] = allocator.dupeZ(u8, entry) catch return error.ExecFailed;
+                env_z[i] = env_bufs[i].ptr;
+            }
+            break :blk env.len;
+        } else 0;
+
         const pid = posix.fork() catch {
-            // Clean up allocated strings on fork failure
-            for (0..argv.len) |i| {
-                allocator.free(argv_bufs[i]);
-            }
-            if (cwd_z) |z| {
-                allocator.free(z);
-            }
+            for (0..argv.len) |i| allocator.free(argv_bufs[i]);
+            for (0..env_count) |i| allocator.free(env_bufs[i]);
+            if (cwd_z) |z| allocator.free(z);
             return error.ForkFailed;
         };
 
         if (pid == 0) {
             // Child process - no allocator use after this point
-            self.setupChild(&argv_z, argv.len, cwd_z) catch |err| {
+            self.setupChild(&argv_z, argv.len, cwd_z, env_z[0..env_count]) catch |err| {
                 log.err("child process setup failed: {}", .{err});
                 posix.exit(1);
             };
@@ -156,21 +164,17 @@ pub const Pty = struct {
             self.child_pid = pid;
 
             // Close slave_fd in parent — matches portable_pty behavior.
-            // The child has its own copy via dup2 to stdin/stdout/stderr.
             posix.close(self.slave_fd);
             self.slave_fd = -1;
 
             // Free the duplicated strings in parent (child has its own copy after fork)
-            for (0..argv.len) |i| {
-                allocator.free(argv_bufs[i]);
-            }
-            if (cwd_z) |z| {
-                allocator.free(z);
-            }
+            for (0..argv.len) |i| allocator.free(argv_bufs[i]);
+            for (0..env_count) |i| allocator.free(env_bufs[i]);
+            if (cwd_z) |z| allocator.free(z);
         }
     }
 
-    fn setupChild(self: *Pty, argv_z: *const [64:null]?[*:0]const u8, argc: usize, cwd_z: ?[:0]const u8) !void {
+    fn setupChild(self: *Pty, argv_z: *const [64:null]?[*:0]const u8, argc: usize, cwd_z: ?[:0]const u8, extra_env_z: []const ?[*:0]const u8) !void {
         if (c.setsid() < 0) return error.SetSidFailed;
 
         // Close ALL inherited fds > 2 except slave_fd to prevent
@@ -199,7 +203,7 @@ pub const Pty = struct {
         if (cwd_z) |dir| posix.chdir(dir) catch return error.ChdirFailed;
 
         var env_buf: [256]?[*:0]const u8 = undefined;
-        const env_count = buildChildEnv(&env_buf);
+        const env_count = buildChildEnv(&env_buf, extra_env_z);
         const envp: [*:null]const ?[*:0]const u8 = @ptrCast(&env_buf);
         const err = posix.execvpeZ(argv_z[0].?, @ptrCast(argv_z[0..argc :null]), envp);
         log.err("execvpe failed: {}", .{err});
@@ -225,27 +229,49 @@ pub const Pty = struct {
         _ = c.sigprocmask(c.SIG_SETMASK, &empty_cset, null);
     }
 
-    /// Build child environment: copy parent env, replace TERM, add COLORTERM.
-    fn buildChildEnv(env_buf: *[256]?[*:0]const u8) usize {
+    /// Build child environment: copy parent env, replace TERM, add COLORTERM,
+    /// then overlay any extra KEY=VALUE entries from the caller.
+    fn buildChildEnv(env_buf: *[256]?[*:0]const u8, extra_env_z: []const ?[*:0]const u8) usize {
         var env_count: usize = 0;
 
         var i: usize = 0;
         while (std.c.environ[i]) |entry| : (i += 1) {
-            if (env_count >= env_buf.len - 3) break;
+            if (env_count >= env_buf.len - 3 - extra_env_z.len) break;
             const entry_slice = std.mem.span(entry);
-            if (!std.mem.startsWith(u8, entry_slice, "TERM=")) {
-                env_buf[env_count] = entry;
-                env_count += 1;
-            }
+            // Skip TERM (we override it) and any keys that extra_env overrides
+            if (std.mem.startsWith(u8, entry_slice, "TERM=")) continue;
+            if (isOverriddenByZ(entry_slice, extra_env_z)) continue;
+            env_buf[env_count] = entry;
+            env_count += 1;
         }
 
-        std.debug.assert(env_count + 3 <= env_buf.len);
+        std.debug.assert(env_count + 3 + extra_env_z.len <= env_buf.len);
         env_buf[env_count] = "TERM=xterm-256color";
         env_count += 1;
         env_buf[env_count] = "COLORTERM=truecolor";
         env_count += 1;
+
+        // Append extra env entries (null-terminated, prepared before fork)
+        for (extra_env_z) |entry| {
+            env_buf[env_count] = entry;
+            env_count += 1;
+        }
+
         env_buf[env_count] = null;
         return env_count;
+    }
+
+    /// Check if any entry in extra overrides the same key as parent_entry.
+    fn isOverriddenByZ(parent_entry: []const u8, extra: []const ?[*:0]const u8) bool {
+        const eq_pos = std.mem.indexOfScalar(u8, parent_entry, '=') orelse return false;
+        const parent_key = parent_entry[0 .. eq_pos + 1]; // include '='
+        for (extra) |e| {
+            if (e) |entry| {
+                const entry_slice = std.mem.span(entry);
+                if (std.mem.startsWith(u8, entry_slice, parent_key)) return true;
+            }
+        }
+        return false;
     }
 
     /// Resize the PTY
@@ -389,7 +415,7 @@ test "pty in-band size report reaches child" {
     var pty = try Pty.open(24, 80);
     defer pty.close();
 
-    try pty.spawn(allocator, &[_][]const u8{"cat"}, null);
+    try pty.spawn(allocator, &[_][]const u8{"cat"}, null, null);
     std.Thread.sleep(50 * std.time.ns_per_ms);
 
     const report = "\x1b[48;40;120;0;0t";

@@ -408,7 +408,7 @@ pub const Client = struct {
 
     pub fn closeSession(self: *Client, session: ?[]const u8) !ParsedResponse {
         return self.request(.{
-            .close = .{
+            .kill = .{
                 .session = session,
             },
         });

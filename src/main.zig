@@ -319,7 +319,7 @@ fn handleWait(client: *Client, args: []const []const u8) !ParsedResponse {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
             session = args[i];
-        } else if (std.mem.eql(u8, arg, "--regex") or std.mem.eql(u8, arg, "-r")) {
+        } else if (std.mem.eql(u8, arg, "--regex") or std.mem.eql(u8, arg, "-e")) {
             regex = true;
         } else if (std.mem.eql(u8, arg, "--timeout") or std.mem.eql(u8, arg, "-t")) {
             i += 1;
@@ -432,6 +432,7 @@ fn handleClick(client: *Client, args: []const []const u8) !ParsedResponse {
     var session: ?[]const u8 = null;
     var row: ?u16 = null;
     var col: ?u16 = null;
+    var button: protocol.MouseButton = .left;
     var shift = false;
     var ctrl = false;
     var alt = false;
@@ -444,6 +445,13 @@ fn handleClick(client: *Client, args: []const []const u8) !ParsedResponse {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
             session = args[i];
+        } else if (std.mem.eql(u8, arg, "--button") or std.mem.eql(u8, arg, "-b")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            button = parseMouseButton(args[i]) orelse {
+                std.debug.print("Unknown button: {s}\n", .{args[i]});
+                return error.InvalidArgument;
+            };
         } else if (std.mem.eql(u8, arg, "--shift")) {
             shift = true;
         } else if (std.mem.eql(u8, arg, "--ctrl")) {
@@ -468,7 +476,7 @@ fn handleClick(client: *Client, args: []const []const u8) !ParsedResponse {
         .send = .{
             .session = session,
             .mouse = .{
-                .button = .left,
+                .button = button,
                 .row = row.?,
                 .col = col.?,
                 .modifiers = if (shift or ctrl or alt)
@@ -553,6 +561,13 @@ fn handleScroll(client: *Client, args: []const []const u8) !ParsedResponse {
     }
 
     return client.scroll(session, direction.?, amount);
+}
+
+fn parseMouseButton(name: []const u8) ?protocol.MouseButton {
+    if (std.mem.eql(u8, name, "left")) return .left;
+    if (std.mem.eql(u8, name, "right")) return .right;
+    if (std.mem.eql(u8, name, "middle")) return .middle;
+    return null;
 }
 
 fn printVersion() !void {
@@ -683,7 +698,7 @@ fn printUsage() !void {
         \\
         \\  wait <pattern>           Wait for text to appear
         \\    --session, -s <id>     Target session
-        \\    --regex, -r            Use regex matching
+        \\    --regex, -e            Use regex matching
         \\    --timeout, -t <ms>     Timeout in milliseconds (default: 30000)
         \\
         \\  resize <cols> <rows>     Resize terminal
@@ -691,6 +706,7 @@ fn printUsage() !void {
         \\
         \\  click <row> <col>        Click at position
         \\    --session, -s <id>     Target session
+        \\    --button, -b <btn>     Button: left, right, middle (default: left)
         \\    --shift                With Shift modifier
         \\    --ctrl                 With Ctrl modifier
         \\    --alt                  With Alt modifier

@@ -307,7 +307,7 @@ pub const Daemon = struct {
             .resize => |params| self.handleResize(request.id, params),
             .wait => |params| self.handleWait(request.id, params),
             .scroll => |params| self.handleScroll(request.id, params),
-            .close => |params| self.handleClose(request.id, params),
+            .kill => |params| self.handleClose(request.id, params),
             .info => |params| self.handleInfo(request.id, params),
             .signal => |params| self.handleSignal(request.id, params),
             .list => self.handleList(request.id),
@@ -355,6 +355,7 @@ pub const Daemon = struct {
             const msg = switch (err) {
                 error.TooManySessions => "Too many sessions",
                 error.DuplicateName => "Session name already exists",
+                error.InvalidName => "Invalid session name (use alphanumeric, underscore, hyphen; max 64 chars)",
                 else => "Failed to spawn session",
             };
             return errorResponse(id, .spawn_failed, msg);
@@ -365,6 +366,15 @@ pub const Daemon = struct {
             return errorResponse(id, .internal, "Memory allocation failed");
         };
 
+        const name_copy = if (params.name) |n|
+            (self.allocator.dupe(u8, n) catch null)
+        else
+            null;
+        const shell_copy = if (params.shell) |s|
+            (self.allocator.dupe(u8, s) catch null)
+        else
+            null;
+
         return .{
             .id = id,
             .success = true,
@@ -372,6 +382,10 @@ pub const Daemon = struct {
                 .session_created = .{
                     .session_id = id_copy,
                     .message = "Session created",
+                    .name = name_copy,
+                    .shell = shell_copy,
+                    .cols = cols,
+                    .rows = rows,
                 },
             },
         };

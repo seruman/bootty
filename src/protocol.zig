@@ -18,7 +18,7 @@ pub const Command = union(enum) {
     resize: ResizeParams,
     wait: WaitParams,
     scroll: ScrollParams,
-    close: CloseParams,
+    kill: CloseParams,
     info: InfoParams,
     signal: SignalParams,
     list: void,
@@ -138,6 +138,10 @@ pub const Result = union(enum) {
 pub const SessionCreated = struct {
     session_id: []const u8,
     message: []const u8,
+    name: ?[]const u8 = null,
+    shell: ?[]const u8 = null,
+    cols: ?u16 = null,
+    rows: ?u16 = null,
 };
 
 pub const Screenshot = struct {
@@ -241,7 +245,11 @@ pub fn parseResponse(allocator: Allocator, json_data: []const u8) !std.json.Pars
 pub fn freeResponse(allocator: Allocator, response: *Response) void {
     if (response.result) |result| {
         switch (result) {
-            .session_created => |sc| allocator.free(sc.session_id),
+            .session_created => |sc| {
+                allocator.free(sc.session_id);
+                if (sc.name) |n| allocator.free(n);
+                if (sc.shell) |s| allocator.free(s);
+            },
             .screenshot => |s| allocator.free(s.content),
             .screenshot_chunk => |chunk| allocator.free(chunk.data),
             .sessions => |sessions| {

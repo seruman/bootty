@@ -279,11 +279,10 @@ pub const SessionManager = struct {
             return error.TooManySessions;
         }
 
-        // Check for duplicate name
+        // Validate and check for duplicate name
         if (name) |n| {
-            if (self.names.contains(n)) {
-                return error.DuplicateName;
-            }
+            if (!isValidName(n)) return error.InvalidName;
+            if (self.names.contains(n)) return error.DuplicateName;
         }
 
         // Create PTY
@@ -560,6 +559,25 @@ pub const SessionManager = struct {
         }
     }
 };
+
+/// Validate session name: non-empty, max 64 chars, alphanumeric + underscore/hyphen.
+fn isValidName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 64) return false;
+    for (name) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '-') return false;
+    }
+    return true;
+}
+
+test "session name validation" {
+    try std.testing.expect(isValidName("my-session"));
+    try std.testing.expect(isValidName("test_123"));
+    try std.testing.expect(isValidName("a"));
+    try std.testing.expect(!isValidName(""));
+    try std.testing.expect(!isValidName("has space"));
+    try std.testing.expect(!isValidName("has.dot"));
+    try std.testing.expect(!isValidName("a" ** 65));
+}
 
 test "session id" {
     const id = SessionId.generate();

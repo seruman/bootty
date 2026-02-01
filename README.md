@@ -168,19 +168,6 @@ Resize the terminal.
 bootty resize 120 40
 ```
 
-### watch
-
-Stream events from a session. Prints screen content on each change and
-an exit event when the child process terminates. With `--json`, each event
-is a separate JSON line for machine consumption.
-
-    bootty watch [--session <id>] [name-or-id]
-
-```
-bootty watch editor
-bootty --json watch dev
-```
-
 ### signal
 
 Send a signal to a session's child process without closing the session.

@@ -21,7 +21,6 @@ pub const Command = union(enum) {
     kill: CloseParams,
     info: InfoParams,
     signal: SignalParams,
-    watch: WatchParams,
     list: void,
     shutdown: void,
 };
@@ -107,21 +106,6 @@ pub const SignalParams = struct {
     signal: []const u8,
 };
 
-pub const WatchParams = struct {
-    session: ?[]const u8 = null,
-};
-
-pub const EventType = enum {
-    output,
-    exit,
-};
-
-pub const Event = struct {
-    type: EventType,
-    content: ?[]const u8 = null,
-    exit_code: ?u8 = null,
-};
-
 pub const ScrollParams = struct {
     session: ?[]const u8 = null,
     direction: ScrollDirection,
@@ -150,7 +134,6 @@ pub const Result = union(enum) {
     sessions: []const SessionInfo,
     session_detail: SessionDetail,
     wait: WaitResult,
-    event: Event,
     ok: []const u8,
 };
 
@@ -286,9 +269,6 @@ pub fn freeResponse(allocator: Allocator, response: *Response) void {
             },
             .wait => |w| {
                 if (w.matched_text) |mt| allocator.free(mt);
-            },
-            .event => |ev| {
-                if (ev.content) |c| allocator.free(c);
             },
             .ok, .screenshot_begin, .screenshot_end => {},
         }
@@ -472,33 +452,4 @@ test "response round-trip: wait result" {
     const w = parsed.value.result.?.wait;
     try std.testing.expect(w.found);
     try std.testing.expectEqual(@as(u64, 150), w.elapsed_ms);
-}
-
-test "response round-trip: event" {
-    const allocator = std.testing.allocator;
-
-    // Output event
-    const json = try serialize(allocator, Response{
-        .id = "r4",
-        .success = true,
-        .result = .{ .event = .{ .type = .output, .content = "$ ls\n" } },
-    });
-    defer allocator.free(json);
-    var parsed = try parseResponse(allocator, json);
-    defer parsed.deinit();
-    const ev = parsed.value.result.?.event;
-    try std.testing.expectEqual(EventType.output, ev.type);
-    try std.testing.expectEqualStrings("$ ls\n", ev.content.?);
-
-    // Exit event
-    const exit_json = try serialize(allocator, Response{
-        .id = "r5",
-        .success = true,
-        .result = .{ .event = .{ .type = .exit, .exit_code = 0 } },
-    });
-    defer allocator.free(exit_json);
-    var exit_parsed = try parseResponse(allocator, exit_json);
-    defer exit_parsed.deinit();
-    try std.testing.expectEqual(EventType.exit, exit_parsed.value.result.?.event.type);
-    try std.testing.expectEqual(@as(?u8, 0), exit_parsed.value.result.?.event.exit_code);
 }

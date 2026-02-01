@@ -762,3 +762,224 @@ test "e2e named sessions resolve by name" {
     var close_resp = try h.client_inst.closeSession("editor");
     defer close_resp.deinit();
 }
+
+test "e2e type sends text to terminal" {
+    var h = try TestHarness.setup();
+    defer h.teardown();
+    try h.start();
+
+    const sid = try h.spawn("cat");
+    defer h.allocator.free(sid);
+
+    var type_resp = try h.client_inst.sendText(sid, "hello world");
+    defer type_resp.deinit();
+    try std.testing.expect(type_resp.value.success);
+
+    std.Thread.sleep(200 * std.time.ns_per_ms);
+
+    var ss_resp = try h.client_inst.screenshot(sid, .text);
+    defer ss_resp.deinit();
+    const content = ss_resp.value.result.?.screenshot.content;
+    try std.testing.expect(std.mem.indexOf(u8, content, "hello world") != null);
+
+    var close_resp = try h.client_inst.closeSession(sid);
+    defer close_resp.deinit();
+}
+
+test "e2e key sends key presses" {
+    var h = try TestHarness.setup();
+    defer h.teardown();
+    try h.start();
+
+    // cat -v makes control chars visible (e.g. ^A for Ctrl+A)
+    const sid = try h.spawn("cat -v");
+    defer h.allocator.free(sid);
+
+    // Send Ctrl+A (harmless — doesn't kill process like Ctrl+C)
+    var key_resp = try h.client_inst.sendKeys(sid, &[_][]const u8{"Ctrl+A"});
+    defer key_resp.deinit();
+    try std.testing.expect(key_resp.value.success);
+
+    std.Thread.sleep(200 * std.time.ns_per_ms);
+
+    var ss_resp = try h.client_inst.screenshot(sid, .text);
+    defer ss_resp.deinit();
+    const content = ss_resp.value.result.?.screenshot.content;
+
+    // cat -v renders Ctrl+A as ^A
+    try std.testing.expect(std.mem.indexOf(u8, content, "^A") != null);
+
+    var close_resp = try h.client_inst.closeSession(sid);
+    defer close_resp.deinit();
+}
+
+test "e2e screenshot text matches golden file" {
+    var h = try TestHarness.setup();
+    defer h.teardown();
+    try h.start();
+
+    const sid = try h.spawn("printf 'hello\\nworld'; sleep 10");
+    defer h.allocator.free(sid);
+
+    var wait_resp = try h.client_inst.wait(sid, "world", false, 2000, null);
+    defer wait_resp.deinit();
+    try std.testing.expect(wait_resp.value.result.?.wait.found);
+
+    var ss_resp = try h.client_inst.screenshot(sid, .text);
+    defer ss_resp.deinit();
+    const content = ss_resp.value.result.?.screenshot.content;
+
+    const golden = @embedFile("testdata/screenshot.text");
+    try std.testing.expectEqualStrings(golden, content);
+
+    var close_resp = try h.client_inst.closeSession(sid);
+    defer close_resp.deinit();
+}
+
+test "e2e screenshot html contains markup" {
+    var h = try TestHarness.setup();
+    defer h.teardown();
+    try h.start();
+
+    const sid = try h.spawn("printf 'hello\\nworld'; sleep 10");
+    defer h.allocator.free(sid);
+
+    var wait_resp = try h.client_inst.wait(sid, "world", false, 2000, null);
+    defer wait_resp.deinit();
+    try std.testing.expect(wait_resp.value.result.?.wait.found);
+
+    var ss_resp = try h.client_inst.screenshot(sid, .html);
+    defer ss_resp.deinit();
+    const content = ss_resp.value.result.?.screenshot.content;
+
+    // HTML format should contain markup and our text
+    try std.testing.expect(std.mem.indexOf(u8, content, "hello") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "world") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "<") != null);
+
+    var close_resp = try h.client_inst.closeSession(sid);
+    defer close_resp.deinit();
+}
+
+test "e2e screenshot json contains structured data" {
+    var h = try TestHarness.setup();
+    defer h.teardown();
+    try h.start();
+
+    const sid = try h.spawn("printf 'hello\\nworld'; sleep 10");
+    defer h.allocator.free(sid);
+
+    var wait_resp = try h.client_inst.wait(sid, "world", false, 2000, null);
+    defer wait_resp.deinit();
+    try std.testing.expect(wait_resp.value.result.?.wait.found);
+
+    var ss_resp = try h.client_inst.screenshot(sid, .json);
+    defer ss_resp.deinit();
+    const content = ss_resp.value.result.?.screenshot.content;
+
+    // JSON format should be parseable and contain our text
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        h.allocator,
+        content,
+        .{},
+    );
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value == .object);
+    // Should have a "rows" key with array of row data
+    try std.testing.expect(parsed.value.object.get("rows") != null);
+
+    var close_resp = try h.client_inst.closeSession(sid);
+    defer close_resp.deinit();
+}
+
+test "e2e screenshot vt contains escape sequences" {
+    var h = try TestHarness.setup();
+    defer h.teardown();
+    try h.start();
+
+    const sid = try h.spawn("printf 'hello\\nworld'; sleep 10");
+    defer h.allocator.free(sid);
+
+    var wait_resp = try h.client_inst.wait(sid, "world", false, 2000, null);
+    defer wait_resp.deinit();
+    try std.testing.expect(wait_resp.value.result.?.wait.found);
+
+    var ss_resp = try h.client_inst.screenshot(sid, .vt);
+    defer ss_resp.deinit();
+    const content = ss_resp.value.result.?.screenshot.content;
+
+    // VT format should contain our text and ANSI escape sequences
+    try std.testing.expect(std.mem.indexOf(u8, content, "hello") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "world") != null);
+    // Should contain ESC (0x1b) for SGR reset at minimum
+    try std.testing.expect(std.mem.indexOf(u8, content, "\x1b[") != null);
+
+    var close_resp = try h.client_inst.closeSession(sid);
+    defer close_resp.deinit();
+}
+
+test "e2e list returns active sessions" {
+    var h = try TestHarness.setup();
+    defer h.teardown();
+    try h.start();
+
+    const sid1 = try h.spawnNamed("alpha", "sleep 300");
+    defer h.allocator.free(sid1);
+    const sid2 = try h.spawnNamed("beta", "sleep 300");
+    defer h.allocator.free(sid2);
+
+    var list_resp = try h.client_inst.listSessions();
+    defer list_resp.deinit();
+    try std.testing.expect(list_resp.value.success);
+
+    const sessions = list_resp.value.result.?.sessions;
+    try std.testing.expectEqual(@as(usize, 2), sessions.len);
+
+    // Verify both names appear (order may vary)
+    var found_alpha = false;
+    var found_beta = false;
+    for (sessions) |s| {
+        if (s.name) |name| {
+            if (std.mem.eql(u8, name, "alpha")) found_alpha = true;
+            if (std.mem.eql(u8, name, "beta")) found_beta = true;
+        }
+    }
+    try std.testing.expect(found_alpha);
+    try std.testing.expect(found_beta);
+
+    var close1 = try h.client_inst.closeSession("alpha");
+    defer close1.deinit();
+    var close2 = try h.client_inst.closeSession("beta");
+    defer close2.deinit();
+}
+
+test "e2e kill closes session" {
+    var h = try TestHarness.setup();
+    defer h.teardown();
+    try h.start();
+
+    const sid = try h.spawnNamed("victim", "sleep 300");
+    defer h.allocator.free(sid);
+
+    // Verify it exists
+    {
+        var info_resp = try h.client_inst.sessionInfo("victim");
+        defer info_resp.deinit();
+        try std.testing.expect(info_resp.value.success);
+        try std.testing.expect(info_resp.value.result.?.session_detail.alive);
+    }
+
+    // Kill it
+    var kill_resp = try h.client_inst.closeSession("victim");
+    defer kill_resp.deinit();
+    try std.testing.expect(kill_resp.value.success);
+
+    // Wait for cleanup
+    std.Thread.sleep(300 * std.time.ns_per_ms);
+
+    // Should be gone — info returns failure
+    var info_resp = try h.client_inst.sessionInfo("victim");
+    defer info_resp.deinit();
+    try std.testing.expect(!info_resp.value.success);
+}

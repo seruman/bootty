@@ -836,7 +836,7 @@ test "e2e screenshot text matches golden file" {
     defer close_resp.deinit();
 }
 
-test "e2e screenshot html contains markup" {
+test "e2e screenshot html matches golden file" {
     var h = try TestHarness.setup();
     defer h.teardown();
     try h.start();
@@ -852,16 +852,14 @@ test "e2e screenshot html contains markup" {
     defer ss_resp.deinit();
     const content = ss_resp.value.result.?.screenshot.content;
 
-    // HTML format should contain markup and our text
-    try std.testing.expect(std.mem.indexOf(u8, content, "hello") != null);
-    try std.testing.expect(std.mem.indexOf(u8, content, "world") != null);
-    try std.testing.expect(std.mem.indexOf(u8, content, "<") != null);
+    const golden = @embedFile("testdata/screenshot.html");
+    try std.testing.expectEqualStrings(golden, content);
 
     var close_resp = try h.client_inst.closeSession(sid);
     defer close_resp.deinit();
 }
 
-test "e2e screenshot json contains structured data" {
+test "e2e screenshot json matches golden file" {
     var h = try TestHarness.setup();
     defer h.teardown();
     try h.start();
@@ -877,23 +875,14 @@ test "e2e screenshot json contains structured data" {
     defer ss_resp.deinit();
     const content = ss_resp.value.result.?.screenshot.content;
 
-    // JSON format should be parseable and contain our text
-    const parsed = try std.json.parseFromSlice(
-        std.json.Value,
-        h.allocator,
-        content,
-        .{},
-    );
-    defer parsed.deinit();
-    try std.testing.expect(parsed.value == .object);
-    // Should have a "rows" key with array of row data
-    try std.testing.expect(parsed.value.object.get("rows") != null);
+    const golden = @embedFile("testdata/screenshot.json");
+    try std.testing.expectEqualStrings(golden, content);
 
     var close_resp = try h.client_inst.closeSession(sid);
     defer close_resp.deinit();
 }
 
-test "e2e screenshot vt contains escape sequences" {
+test "e2e screenshot vt matches golden file" {
     var h = try TestHarness.setup();
     defer h.teardown();
     try h.start();
@@ -909,11 +898,8 @@ test "e2e screenshot vt contains escape sequences" {
     defer ss_resp.deinit();
     const content = ss_resp.value.result.?.screenshot.content;
 
-    // VT format should contain our text and ANSI escape sequences
-    try std.testing.expect(std.mem.indexOf(u8, content, "hello") != null);
-    try std.testing.expect(std.mem.indexOf(u8, content, "world") != null);
-    // Should contain ESC (0x1b) for SGR reset at minimum
-    try std.testing.expect(std.mem.indexOf(u8, content, "\x1b[") != null);
+    const golden = @embedFile("testdata/screenshot.vt");
+    try std.testing.expectEqualStrings(golden, content);
 
     var close_resp = try h.client_inst.closeSession(sid);
     defer close_resp.deinit();

@@ -21,6 +21,7 @@ pub const Daemon = struct {
     server_fd: ?posix.socket_t = null,
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     last_activity: i64 = 0,
+    watch_threads: std.array_list.Managed(std.Thread) = undefined,
 
     const idle_timeout_secs = 300; // 5 minutes
     const max_request_size = 64 * 1024; // 64 KB
@@ -40,11 +41,16 @@ pub const Daemon = struct {
             .socket_path = socket_path,
             .pid_path = pid_path,
             .last_activity = std.time.timestamp(),
+            .watch_threads = std.array_list.Managed(std.Thread).init(allocator),
         };
     }
 
     pub fn deinit(self: *Daemon) void {
         self.stop();
+        // Join all watch threads before destroying sessions, so watch
+        // threads don't access freed terminal memory.
+        for (self.watch_threads.items) |t| t.join();
+        self.watch_threads.deinit();
         self.sessions.deinit();
         self.allocator.free(self.socket_path);
         self.allocator.free(self.pid_path);
@@ -244,10 +250,11 @@ pub const Daemon = struct {
             .session = session_ptr,
         };
 
-        _ = std.Thread.spawn(.{}, watchThread, .{ctx}) catch {
+        const thread = std.Thread.spawn(.{}, watchThread, .{ctx}) catch {
             self.allocator.destroy(ctx);
             return false;
         };
+        self.watch_threads.append(thread) catch {};
 
         return true;
     }
@@ -898,7 +905,15 @@ fn watchThread(ctx: *WatchCtx) void {
     const id = "watch";
 
     while (ctx.daemon.running.load(.seq_cst) and ctx.session.running.load(.seq_cst)) {
-        std.Thread.sleep(200 * std.time.ns_per_ms);
+        // Sleep in small increments so we notice shutdown quickly
+        for (0..20) |_| {
+            if (!ctx.daemon.running.load(.seq_cst)) return;
+            std.Thread.sleep(10 * std.time.ns_per_ms);
+        }
+
+        // Re-check after sleep before touching session data
+        if (!ctx.daemon.running.load(.seq_cst)) return;
+        if (!ctx.session.running.load(.seq_cst)) break;
 
         // Check for output changes
         const text = blk: {
@@ -918,12 +933,14 @@ fn watchThread(ctx: *WatchCtx) void {
         }
     }
 
-    // Send exit event
-    const exit_code = ctx.session.pty.exitCode();
-    sendWatchEvent(ctx, id, .{
-        .type = .exit,
-        .exit_code = exit_code,
-    }) catch {};
+    // Only access session if daemon is still running (session not freed)
+    if (ctx.daemon.running.load(.seq_cst)) {
+        const exit_code = ctx.session.pty.exitCode();
+        sendWatchEvent(ctx, id, .{
+            .type = .exit,
+            .exit_code = exit_code,
+        }) catch {};
+    }
 }
 
 fn sendWatchEvent(ctx: *WatchCtx, id: []const u8, event: protocol.Event) !void {

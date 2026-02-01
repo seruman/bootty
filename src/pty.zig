@@ -170,81 +170,67 @@ pub const Pty = struct {
     }
 
     fn setupChild(self: *Pty, argv_z: *const [64:null]?[*:0]const u8, argc: usize, cwd_z: ?[:0]const u8) !void {
-        // Create new session — must happen before TIOCSCTTY
-        if (c.setsid() < 0) {
-            return error.SetSidFailed;
-        }
+        if (c.setsid() < 0) return error.SetSidFailed;
 
-        // Close ALL inherited fds > 2 except slave_fd.
-        // This matches portable_pty's close_random_fds() and prevents
-        // leaked daemon fds (epoll, Zig runtime pipes, etc.) from
-        // interfering with the child's terminal session.
-        // Use C close() since posix.close() panics on EBADF.
+        // Close ALL inherited fds > 2 except slave_fd to prevent
+        // leaked daemon fds from interfering with the child session.
         {
             var fd: c_int = 3;
             while (fd < 256) : (fd += 1) {
-                if (fd != self.slave_fd) {
-                    _ = c.close(fd);
-                }
+                if (fd != self.slave_fd) _ = c.close(fd);
             }
         }
 
-        // Dup slave to stdin/stdout/stderr BEFORE TIOCSCTTY
         try posix.dup2(self.slave_fd, posix.STDIN_FILENO);
         try posix.dup2(self.slave_fd, posix.STDOUT_FILENO);
         try posix.dup2(self.slave_fd, posix.STDERR_FILENO);
+        if (self.slave_fd > 2) posix.close(self.slave_fd);
 
-        if (self.slave_fd > 2) {
-            posix.close(self.slave_fd);
-        }
-
-        // Set controlling terminal on fd 0 (stdin) AFTER dup2.
-        // This matches portable_pty which uses TIOCSCTTY(0) after
-        // redirecting stdin to the slave fd. Using stdin (fd 0) instead
-        // of the raw slave_fd ensures proper kernel association.
+        // Set controlling terminal on stdin AFTER dup2
         switch (posix.errno(c.ioctl(posix.STDIN_FILENO, tiocsctty, @as(c_ulong, 0)))) {
             .SUCCESS => {},
             else => return error.IoctlFailed,
         }
-
-        // Make this process group the foreground process group for the terminal.
-        // This improves SIGWINCH delivery semantics for some applications.
         _ = c.tcsetpgrp(posix.STDIN_FILENO, c.getpid());
 
-        // Reset signal handlers to default
+        resetChildSignals();
+
+        if (cwd_z) |dir| posix.chdir(dir) catch return error.ChdirFailed;
+
+        var env_buf: [256]?[*:0]const u8 = undefined;
+        const env_count = buildChildEnv(&env_buf);
+        const envp: [*:null]const ?[*:0]const u8 = @ptrCast(&env_buf);
+        const err = posix.execvpeZ(argv_z[0].?, @ptrCast(argv_z[0..argc :null]), envp);
+        log.err("execvpe failed: {}", .{err});
+        _ = env_count;
+        return error.ExecFailed;
+    }
+
+    /// Reset signal handlers and unblock all signals for the child process.
+    fn resetChildSignals() void {
         var sa: posix.Sigaction = .{
             .handler = .{ .handler = posix.SIG.DFL },
             .mask = posix.sigemptyset(),
             .flags = 0,
         };
-        posix.sigaction(posix.SIG.HUP, &sa, null);
-        posix.sigaction(posix.SIG.INT, &sa, null);
-        posix.sigaction(posix.SIG.QUIT, &sa, null);
-        posix.sigaction(posix.SIG.TERM, &sa, null);
-        posix.sigaction(posix.SIG.CHLD, &sa, null);
-        posix.sigaction(posix.SIG.PIPE, &sa, null);
-        posix.sigaction(posix.SIG.WINCH, &sa, null);
-        posix.sigaction(posix.SIG.ALRM, &sa, null);
+        const signals = [_]u6{
+            posix.SIG.HUP,  posix.SIG.INT,  posix.SIG.QUIT,  posix.SIG.TERM,
+            posix.SIG.CHLD, posix.SIG.PIPE, posix.SIG.WINCH, posix.SIG.ALRM,
+        };
+        for (signals) |sig| posix.sigaction(sig, &sa, null);
 
-        // Unblock all signals
         var empty_cset: c.sigset_t = undefined;
         _ = c.sigemptyset(&empty_cset);
         _ = c.sigprocmask(c.SIG_SETMASK, &empty_cset, null);
+    }
 
-        // Change directory if specified
-        if (cwd_z) |dir| {
-            posix.chdir(dir) catch return error.ChdirFailed;
-        }
-
-        // Build environment with TERM set
-        var env_buf: [256]?[*:0]const u8 = undefined;
+    /// Build child environment: copy parent env, replace TERM, add COLORTERM.
+    fn buildChildEnv(env_buf: *[256]?[*:0]const u8) usize {
         var env_count: usize = 0;
 
-        // Copy parent environment, skipping existing TERM
         var i: usize = 0;
         while (std.c.environ[i]) |entry| : (i += 1) {
-            if (env_count >= env_buf.len - 2) break; // Leave room for TERM + null
-            // Skip existing TERM entries
+            if (env_count >= env_buf.len - 3) break;
             const entry_slice = std.mem.span(entry);
             if (!std.mem.startsWith(u8, entry_slice, "TERM=")) {
                 env_buf[env_count] = entry;
@@ -252,19 +238,13 @@ pub const Pty = struct {
             }
         }
 
-        // Add TERM=xterm-256color (widely supported, matches prise)
+        std.debug.assert(env_count + 3 <= env_buf.len);
         env_buf[env_count] = "TERM=xterm-256color";
         env_count += 1;
-        // Add COLORTERM=truecolor for true color support
         env_buf[env_count] = "COLORTERM=truecolor";
         env_count += 1;
         env_buf[env_count] = null;
-
-        // Execute with modified environment (execvpeZ searches PATH)
-        const envp: [*:null]const ?[*:0]const u8 = @ptrCast(&env_buf);
-        const err = posix.execvpeZ(argv_z[0].?, @ptrCast(argv_z[0..argc :null]), envp);
-        log.err("execvpe failed: {}", .{err});
-        return error.ExecFailed;
+        return env_count;
     }
 
     /// Resize the PTY
@@ -339,21 +319,24 @@ pub const Pty = struct {
     /// Kill the child process
     pub fn kill(self: *Pty) void {
         if (self.child_pid) |pid| {
+            // Try graceful shutdown first
             posix.kill(pid, posix.SIG.TERM) catch |err| {
                 log.warn("Failed to send SIGTERM to {d}: {}", .{ pid, err });
             };
-            // Give it a moment, then force kill
+
+            // Check if it exited after SIGTERM
             std.Thread.sleep(100 * std.time.ns_per_ms);
+            const term_result = posix.waitpid(pid, std.c.W.NOHANG);
+            if (term_result.pid != 0) {
+                self.child_pid = null;
+                return;
+            }
+
+            // Force kill — SIGKILL guarantees termination so blocking wait is safe
             posix.kill(pid, posix.SIG.KILL) catch |err| {
                 log.warn("Failed to send SIGKILL to {d}: {}", .{ pid, err });
             };
-            // Use WNOHANG to avoid blocking if already reaped by cleanupDead
-            const result = posix.waitpid(pid, std.c.W.NOHANG);
-            if (result.pid == 0) {
-                // Not yet exited, wait briefly
-                std.Thread.sleep(50 * std.time.ns_per_ms);
-                _ = posix.waitpid(pid, std.c.W.NOHANG);
-            }
+            _ = posix.waitpid(pid, 0);
             self.child_pid = null;
         }
     }

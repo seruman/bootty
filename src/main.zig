@@ -23,6 +23,8 @@ const ParsedResponse = client_mod.ParsedResponse;
 const Daemon = @import("daemon.zig").Daemon;
 const protocol = @import("protocol.zig");
 
+const version = "0.1.0";
+
 pub fn main() !void {
     var gpa = std.heap.DebugAllocator(.{}).init;
     defer _ = gpa.deinit();
@@ -36,7 +38,24 @@ pub fn main() !void {
         return;
     }
 
-    const command = args[1];
+    // Parse global flags before subcommand
+    var json_output = false;
+    var cmd_start: usize = 1;
+    while (cmd_start < args.len) : (cmd_start += 1) {
+        const arg = args[cmd_start];
+        if (std.mem.eql(u8, arg, "--json") or std.mem.eql(u8, arg, "-j")) {
+            json_output = true;
+        } else {
+            break;
+        }
+    }
+
+    if (cmd_start >= args.len) {
+        try printUsage();
+        return;
+    }
+
+    const command = args[cmd_start];
 
     if (std.mem.eql(u8, command, "daemon")) {
         try runDaemon(allocator);
@@ -45,8 +64,13 @@ pub fn main() !void {
         std.mem.eql(u8, command, "-h"))
     {
         try printUsage();
+    } else if (std.mem.eql(u8, command, "version") or
+        std.mem.eql(u8, command, "--version") or
+        std.mem.eql(u8, command, "-V"))
+    {
+        try printVersion();
     } else {
-        try runClient(allocator, command, args[2..]);
+        try runClient(allocator, command, args[cmd_start + 1 ..], json_output);
     }
 }
 
@@ -76,7 +100,12 @@ fn setupDaemonLogging() void {
     }
 }
 
-fn runClient(allocator: Allocator, command: []const u8, args: []const []const u8) !void {
+fn runClient(
+    allocator: Allocator,
+    command: []const u8,
+    args: []const []const u8,
+    json_output: bool,
+) !void {
     var client = try Client.init(allocator);
     defer client.deinit();
 
@@ -84,7 +113,12 @@ fn runClient(allocator: Allocator, command: []const u8, args: []const []const u8
 
     var parsed = try dispatchCommand(allocator, &client, command, args);
     defer parsed.deinit();
-    try printResponse(parsed.value);
+
+    if (json_output) {
+        try printJsonResponse(allocator, parsed.value);
+    } else {
+        try printResponse(parsed.value);
+    }
 
     // Non-zero exit for daemon-level failures
     if (!parsed.value.success) return error.CommandFailed;
@@ -432,6 +466,26 @@ fn handleScroll(client: *Client, args: []const []const u8) !ParsedResponse {
     return client.scroll(session, direction.?, amount);
 }
 
+fn printVersion() !void {
+    var buf: [256]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&buf);
+    const stdout = &stdout_writer.interface;
+    try stdout.print("bootty {s}\n", .{version});
+    try stdout.flush();
+}
+
+fn printJsonResponse(allocator: Allocator, response: protocol.Response) !void {
+    const json_data = try protocol.serialize(allocator, response);
+    defer allocator.free(json_data);
+
+    var buf: [4096]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&buf);
+    const stdout = &stdout_writer.interface;
+    try stdout.writeAll(json_data);
+    try stdout.writeAll("\n");
+    try stdout.flush();
+}
+
 fn printResponse(response: protocol.Response) !void {
     var buf: [4096]u8 = undefined;
     var stdout_writer = std.fs.File.stdout().writer(&buf);
@@ -498,7 +552,12 @@ fn printUsage() !void {
     try stdout.writeAll(
         \\Bootty: Terminal Automation CLI for AI Agents
         \\
-        \\Usage: bootty <command> [options]
+        \\Usage: bootty [--json] <command> [options]
+        \\
+        \\Global flags:
+        \\  --json, -j               Output raw JSON responses
+        \\  --version, -V            Print version and exit
+        \\  --help, -h               Print this help message
         \\
         \\Commands:
         \\  spawn [shell] [args...]  Create a new terminal session

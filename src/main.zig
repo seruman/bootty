@@ -151,6 +151,8 @@ fn dispatchCommand(
         return handleKill(client, args);
     } else if (std.mem.eql(u8, command, "info")) {
         return handleInfo(client, args);
+    } else if (std.mem.eql(u8, command, "signal")) {
+        return handleSignal(client, args);
     } else if (std.mem.eql(u8, command, "list")) {
         return client.listSessions();
     } else if (std.mem.eql(u8, command, "click")) {
@@ -380,6 +382,30 @@ fn handleKill(client: *Client, args: []const []const u8) !ParsedResponse {
     }
 
     return client.closeSession(session);
+}
+
+fn handleSignal(client: *Client, args: []const []const u8) !ParsedResponse {
+    var session: ?[]const u8 = null;
+    var signal: ?[]const u8 = null;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--session") or std.mem.eql(u8, arg, "-s")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            session = args[i];
+        } else if (!std.mem.startsWith(u8, arg, "-")) {
+            signal = arg;
+        }
+    }
+
+    if (signal == null) {
+        std.debug.print("Error: No signal specified\n", .{});
+        return error.MissingArgument;
+    }
+
+    return client.sendSignal(session, signal.?);
 }
 
 fn handleInfo(client: *Client, args: []const []const u8) !ParsedResponse {
@@ -629,6 +655,7 @@ fn printUsage() !void {
         \\  scroll <up|down> [amount]  Scroll the terminal
         \\    --session, -s <id>     Target session
         \\
+        \\  signal <signal> [session]  Send signal (e.g., TERM, 15, SIGKILL)
         \\  info [session]            Show session details
         \\  kill [session]           Close a session
         \\  list                     List active sessions

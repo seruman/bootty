@@ -414,6 +414,15 @@ pub const Client = struct {
         });
     }
 
+    pub fn sendSignal(self: *Client, session: ?[]const u8, signal: []const u8) !ParsedResponse {
+        return self.request(.{
+            .signal = .{
+                .session = session,
+                .signal = signal,
+            },
+        });
+    }
+
     pub fn sessionInfo(self: *Client, session: ?[]const u8) !ParsedResponse {
         return self.request(.{
             .info = .{

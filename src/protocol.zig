@@ -20,6 +20,7 @@ pub const Command = union(enum) {
     scroll: ScrollParams,
     close: CloseParams,
     info: InfoParams,
+    signal: SignalParams,
     list: void,
     shutdown: void,
 };
@@ -92,6 +93,11 @@ pub const CloseParams = struct {
 
 pub const InfoParams = struct {
     session: ?[]const u8 = null,
+};
+
+pub const SignalParams = struct {
+    session: ?[]const u8 = null,
+    signal: []const u8,
 };
 
 pub const ScrollParams = struct {

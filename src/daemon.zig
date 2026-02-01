@@ -309,6 +309,7 @@ pub const Daemon = struct {
             .scroll => |params| self.handleScroll(request.id, params),
             .close => |params| self.handleClose(request.id, params),
             .info => |params| self.handleInfo(request.id, params),
+            .signal => |params| self.handleSignal(request.id, params),
             .list => self.handleList(request.id),
             .shutdown => self.handleShutdown(request.id),
         };
@@ -680,6 +681,31 @@ pub const Daemon = struct {
         };
     }
 
+    fn handleSignal(self: *Daemon, id: []const u8, params: protocol.SignalParams) protocol.Response {
+        const sig = parseSignal(params.signal) orelse {
+            return errorResponse(id, .invalid_input, "Unknown signal");
+        };
+
+        var guard = self.sessions.resolve(params.session) catch {
+            return errorResponse(id, .session_not_found, "Session not found");
+        };
+        defer guard.deinit();
+
+        const pid = guard.session.pty.child_pid orelse {
+            return errorResponse(id, .invalid_input, "Process not running");
+        };
+
+        posix.kill(pid, sig) catch {
+            return errorResponse(id, .internal, "Failed to send signal");
+        };
+
+        return .{
+            .id = id,
+            .success = true,
+            .result = .{ .ok = "Signal sent" },
+        };
+    }
+
     fn handleInfo(self: *Daemon, id: []const u8, params: protocol.InfoParams) protocol.Response {
         const detail = self.sessions.getInfo(self.allocator, params.session) catch {
             return errorResponse(id, .session_not_found, "Session not found");
@@ -767,6 +793,33 @@ fn resizeTerminal(s: *Session, cols: u16, rows: u16) ResizeResult {
         .in_band_size = s.terminal.inner.modes.get(.in_band_size_reports),
         .already_sized = false,
     };
+}
+
+/// Parse a signal name (e.g. "TERM", "SIGTERM") or number (e.g. "15") into a signal value.
+fn parseSignal(name: []const u8) ?u6 {
+    // Try numeric first
+    if (std.fmt.parseInt(u6, name, 10)) |sig| {
+        return sig;
+    } else |_| {}
+
+    // Strip optional "SIG" prefix
+    const bare = if (std.mem.startsWith(u8, name, "SIG")) name[3..] else name;
+
+    const map = .{
+        .{ "HUP", posix.SIG.HUP },     .{ "INT", posix.SIG.INT },
+        .{ "QUIT", posix.SIG.QUIT },   .{ "KILL", posix.SIG.KILL },
+        .{ "TERM", posix.SIG.TERM },   .{ "USR1", posix.SIG.USR1 },
+        .{ "USR2", posix.SIG.USR2 },   .{ "CONT", posix.SIG.CONT },
+        .{ "STOP", posix.SIG.STOP },   .{ "TSTP", posix.SIG.TSTP },
+        .{ "WINCH", posix.SIG.WINCH }, .{ "PIPE", posix.SIG.PIPE },
+        .{ "ALRM", posix.SIG.ALRM },   .{ "CHLD", posix.SIG.CHLD },
+    };
+
+    inline for (map) |entry| {
+        if (std.ascii.eqlIgnoreCase(bare, entry[0])) return entry[1];
+    }
+
+    return null;
 }
 
 fn errorResponse(id: []const u8, code: protocol.ErrorCode, message: []const u8) protocol.Response {

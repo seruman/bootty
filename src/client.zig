@@ -362,6 +362,7 @@ pub const Client = struct {
         pattern: []const u8,
         regex: bool,
         timeout_ms: ?u64,
+        row: ?u16,
     ) !ParsedResponse {
         return self.request(.{
             .wait = .{
@@ -369,6 +370,7 @@ pub const Client = struct {
                 .pattern = pattern,
                 .regex = regex,
                 .timeout_ms = timeout_ms,
+                .row = row,
             },
         });
     }
@@ -492,7 +494,7 @@ test "e2e spawn wait shutdown" {
     const session_copy = try allocator.dupe(u8, session_id);
     defer allocator.free(session_copy);
 
-    var wait_resp = try client.wait(session_copy, "ready", false, 2000);
+    var wait_resp = try client.wait(session_copy, "ready", false, 2000, null);
     defer wait_resp.deinit();
 
     try std.testing.expect(wait_resp.value.result.?.wait.found);

@@ -582,10 +582,15 @@ pub const Daemon = struct {
                 guard.session.terminal_mutex.lock();
                 defer guard.session.terminal_mutex.unlock();
 
-                const text = guard.session.terminal.plainText() catch {
+                const full_text = guard.session.terminal.plainText() catch {
                     return errorResponse(id, .internal, "Failed to get terminal text");
                 };
-                defer self.allocator.free(text);
+                defer self.allocator.free(full_text);
+
+                const text = if (params.row) |row|
+                    extractRow(full_text, row)
+                else
+                    full_text;
 
                 const match_result = self.matchWait(params, text, if (regex) |*r| r else null) catch {
                     return errorResponse(id, .internal, "Failed to match pattern");
@@ -810,6 +815,24 @@ fn resizeTerminal(s: *Session, cols: u16, rows: u16) ResizeResult {
         .in_band_size = s.terminal.inner.modes.get(.in_band_size_reports),
         .already_sized = false,
     };
+}
+
+/// Extract a single row from newline-delimited terminal text (0-indexed).
+fn extractRow(text: []const u8, row: u16) []const u8 {
+    var current_row: u16 = 0;
+    var line_start: usize = 0;
+
+    for (text, 0..) |ch, idx| {
+        if (ch == '\n') {
+            if (current_row == row) return text[line_start..idx];
+            current_row += 1;
+            line_start = idx + 1;
+        }
+    }
+
+    // Last line (no trailing newline)
+    if (current_row == row) return text[line_start..];
+    return "";
 }
 
 /// Parse a signal name (e.g. "TERM", "SIGTERM") or number (e.g. "15") into a signal value.

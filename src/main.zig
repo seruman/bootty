@@ -138,7 +138,7 @@ fn dispatchCommand(
     if (std.mem.eql(u8, command, "spawn")) {
         return handleSpawn(allocator, client, args);
     } else if (std.mem.eql(u8, command, "type")) {
-        return handleType(client, args);
+        return handleType(allocator, client, args);
     } else if (std.mem.eql(u8, command, "key")) {
         return handleKey(allocator, client, args);
     } else if (std.mem.eql(u8, command, "screenshot")) {
@@ -219,8 +219,10 @@ fn handleSpawn(allocator: Allocator, client: *Client, args: []const []const u8) 
     return client.spawn(shell, cmd_args, name, cols, rows, cwd, env);
 }
 
-fn handleType(client: *Client, args: []const []const u8) !ParsedResponse {
+fn handleType(allocator: Allocator, client: *Client, args: []const []const u8) !ParsedResponse {
     var session: ?[]const u8 = null;
+    var paste = false;
+    var from_stdin = false;
     var text_start: ?usize = null;
 
     var i: usize = 0;
@@ -231,27 +233,38 @@ fn handleType(client: *Client, args: []const []const u8) !ParsedResponse {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
             session = args[i];
+        } else if (std.mem.eql(u8, arg, "--paste") or std.mem.eql(u8, arg, "-p")) {
+            paste = true;
+        } else if (std.mem.eql(u8, arg, "--stdin") or std.mem.eql(u8, arg, "-")) {
+            from_stdin = true;
         } else if (!std.mem.startsWith(u8, arg, "-")) {
             text_start = i;
             break;
         }
     }
 
-    if (text_start == null) {
+    const text = if (from_stdin)
+        try readStdin(allocator)
+    else if (text_start) |start| blk: {
+        const positionals = args[start..];
+        if (positionals.len == 1) break :blk null; // use directly
+        break :blk try std.mem.join(allocator, " ", positionals);
+    } else {
         std.debug.print("Error: No text specified\n", .{});
         return error.MissingArgument;
+    };
+    defer if (text) |t| allocator.free(t);
+
+    // Resolve the actual text to send
+    const raw = text orelse args[text_start.?];
+
+    if (paste) {
+        const wrapped = try std.mem.concat(allocator, u8, &.{ "\x1b[200~", raw, "\x1b[201~" });
+        defer allocator.free(wrapped);
+        return client.sendText(session, wrapped);
     }
 
-    // Single word: send directly without allocation
-    const positionals = args[text_start.?..];
-    if (positionals.len == 1) {
-        return client.sendText(session, positionals[0]);
-    }
-
-    // Multiple words: join with spaces
-    const text = try std.mem.join(client.allocator, " ", positionals);
-    defer client.allocator.free(text);
-    return client.sendText(session, text);
+    return client.sendText(session, raw);
 }
 
 fn handleKey(allocator: Allocator, client: *Client, args: []const []const u8) !ParsedResponse {
@@ -317,6 +330,7 @@ fn handleWait(client: *Client, args: []const []const u8) !ParsedResponse {
     var pattern: ?[]const u8 = null;
     var regex: bool = false;
     var timeout_ms: ?u64 = null;
+    var row: ?u16 = null;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -332,6 +346,10 @@ fn handleWait(client: *Client, args: []const []const u8) !ParsedResponse {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
             timeout_ms = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--row")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            row = try std.fmt.parseInt(u16, args[i], 10);
         } else if (!std.mem.startsWith(u8, arg, "-")) {
             pattern = arg;
         }
@@ -342,7 +360,7 @@ fn handleWait(client: *Client, args: []const []const u8) !ParsedResponse {
         return error.MissingArgument;
     }
 
-    return client.wait(session, pattern.?, regex, timeout_ms);
+    return client.wait(session, pattern.?, regex, timeout_ms, row);
 }
 
 fn handleResize(client: *Client, args: []const []const u8) !ParsedResponse {
@@ -570,6 +588,14 @@ fn handleScroll(client: *Client, args: []const []const u8) !ParsedResponse {
     return client.scroll(session, direction.?, amount);
 }
 
+fn readStdin(allocator: Allocator) ![]u8 {
+    const stdin = std.fs.File.stdin();
+    return stdin.readToEndAlloc(allocator, 1024 * 1024) catch |err| {
+        std.debug.print("Error: Failed to read from stdin: {}\n", .{err});
+        return error.ReadFailed;
+    };
+}
+
 fn parseMouseButton(name: []const u8) ?protocol.MouseButton {
     if (std.mem.eql(u8, name, "left")) return .left;
     if (std.mem.eql(u8, name, "right")) return .right;
@@ -696,6 +722,8 @@ fn printUsage() !void {
         \\
         \\  type <text>              Send text to terminal
         \\    --session, -s <id>     Target session (default: first session)
+        \\    --paste, -p            Wrap in bracketed paste sequences
+        \\    --stdin                Read text from stdin
         \\
         \\  key <key>...             Send key presses (e.g., Enter, Ctrl+C, Up)
         \\    --session, -s <id>     Target session
@@ -708,6 +736,7 @@ fn printUsage() !void {
         \\    --session, -s <id>     Target session
         \\    --regex, -e            Use regex matching
         \\    --timeout, -t <ms>     Timeout in milliseconds (default: 30000)
+        \\    --row <n>              Only check specific row (0-indexed)
         \\
         \\  resize <cols> <rows>     Resize terminal
         \\    --session, -s <id>     Target session

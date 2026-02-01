@@ -90,6 +90,7 @@ pub const WaitParams = struct {
     pattern: []const u8,
     regex: bool = false,
     timeout_ms: ?u64 = null,
+    row: ?u16 = null,
 };
 
 pub const CloseParams = struct {

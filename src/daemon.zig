@@ -1028,6 +1028,34 @@ pub fn getLogPath(allocator: Allocator) ![]const u8 {
     return allocator.dupe(u8, "/tmp/bootty.log");
 }
 
+test "parseSignal handles numeric, named, prefixed, case-insensitive, and unknown" {
+    const expect = std.testing.expectEqual;
+
+    // Numeric
+    try expect(@as(?u6, 15), parseSignal("15"));
+    try expect(@as(?u6, 9), parseSignal("9"));
+
+    // Named
+    try expect(@as(?u6, posix.SIG.TERM), parseSignal("TERM"));
+    try expect(@as(?u6, posix.SIG.KILL), parseSignal("KILL"));
+    try expect(@as(?u6, posix.SIG.HUP), parseSignal("HUP"));
+
+    // SIG prefix
+    try expect(@as(?u6, posix.SIG.TERM), parseSignal("SIGTERM"));
+    try expect(@as(?u6, posix.SIG.KILL), parseSignal("SIGKILL"));
+
+    // Case insensitive
+    try expect(@as(?u6, posix.SIG.TERM), parseSignal("term"));
+    try expect(@as(?u6, posix.SIG.HUP), parseSignal("SIGhup"));
+
+    // Unknown / invalid
+    try expect(@as(?u6, null), parseSignal("BOGUS"));
+    try expect(@as(?u6, null), parseSignal(""));
+    try expect(@as(?u6, null), parseSignal("SIG"));
+    // u6 max is 63, "99" overflows
+    try expect(@as(?u6, null), parseSignal("99"));
+}
+
 /// Check if daemon is running
 pub fn isDaemonRunning(allocator: Allocator) bool {
     const pid_path = getPidPath(allocator) catch return false;

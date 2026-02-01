@@ -305,3 +305,200 @@ test "serialize request" {
     defer allocator.free(json_data);
     try std.testing.expect(json_data.len > 0);
 }
+
+test "request round-trip: spawn" {
+    const allocator = std.testing.allocator;
+    const req = Request{
+        .id = "test-1",
+        .command = .{ .spawn = .{
+            .shell = "/bin/zsh",
+            .name = "editor",
+            .cols = 120,
+            .rows = 40,
+            .cwd = "/tmp",
+        } },
+    };
+    const json = try serialize(allocator, req);
+    defer allocator.free(json);
+
+    var parsed = try parseRequest(allocator, json);
+    defer parsed.deinit();
+
+    try std.testing.expectEqualStrings("test-1", parsed.value.id);
+    const sp = parsed.value.command.spawn;
+    try std.testing.expectEqualStrings("/bin/zsh", sp.shell.?);
+    try std.testing.expectEqualStrings("editor", sp.name.?);
+    try std.testing.expectEqual(@as(u16, 120), sp.cols.?);
+    try std.testing.expectEqual(@as(u16, 40), sp.rows.?);
+}
+
+test "request round-trip: send text" {
+    const allocator = std.testing.allocator;
+    const json = try serialize(allocator, Request{
+        .id = "t2",
+        .command = .{ .send = .{ .text = "hello\n", .session = "abc" } },
+    });
+    defer allocator.free(json);
+
+    var parsed = try parseRequest(allocator, json);
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("hello\n", parsed.value.command.send.text.?);
+    try std.testing.expectEqualStrings("abc", parsed.value.command.send.session.?);
+}
+
+test "request round-trip: wait with regex and row" {
+    const allocator = std.testing.allocator;
+    const json = try serialize(allocator, Request{
+        .id = "t3",
+        .command = .{ .wait = .{
+            .pattern = "error|warn",
+            .regex = true,
+            .timeout_ms = 5000,
+            .row = 3,
+        } },
+    });
+    defer allocator.free(json);
+
+    var parsed = try parseRequest(allocator, json);
+    defer parsed.deinit();
+    const w = parsed.value.command.wait;
+    try std.testing.expectEqualStrings("error|warn", w.pattern);
+    try std.testing.expect(w.regex);
+    try std.testing.expectEqual(@as(u64, 5000), w.timeout_ms.?);
+    try std.testing.expectEqual(@as(u16, 3), w.row.?);
+}
+
+test "request round-trip: mouse click with modifiers" {
+    const allocator = std.testing.allocator;
+    const json = try serialize(allocator, Request{
+        .id = "t4",
+        .command = .{ .send = .{ .mouse = .{
+            .button = .right,
+            .row = 5,
+            .col = 10,
+            .modifiers = .{ .shift = true, .ctrl = true },
+        } } },
+    });
+    defer allocator.free(json);
+
+    var parsed = try parseRequest(allocator, json);
+    defer parsed.deinit();
+    const m = parsed.value.command.send.mouse.?;
+    try std.testing.expectEqual(MouseButton.right, m.button);
+    try std.testing.expectEqual(@as(u16, 5), m.row);
+    try std.testing.expectEqual(@as(u16, 10), m.col);
+    try std.testing.expect(m.modifiers.?.shift);
+    try std.testing.expect(m.modifiers.?.ctrl);
+    try std.testing.expect(!m.modifiers.?.alt);
+}
+
+test "request round-trip: signal and scroll" {
+    const allocator = std.testing.allocator;
+
+    // Signal
+    const sig_json = try serialize(allocator, Request{
+        .id = "t5",
+        .command = .{ .signal = .{ .signal = "TERM", .session = "ed" } },
+    });
+    defer allocator.free(sig_json);
+    var sig_parsed = try parseRequest(allocator, sig_json);
+    defer sig_parsed.deinit();
+    try std.testing.expectEqualStrings("TERM", sig_parsed.value.command.signal.signal);
+
+    // Scroll
+    const scroll_json = try serialize(allocator, Request{
+        .id = "t6",
+        .command = .{ .scroll = .{ .direction = .down, .amount = 5 } },
+    });
+    defer allocator.free(scroll_json);
+    var scroll_parsed = try parseRequest(allocator, scroll_json);
+    defer scroll_parsed.deinit();
+    try std.testing.expectEqual(ScrollDirection.down, scroll_parsed.value.command.scroll.direction);
+    try std.testing.expectEqual(@as(u32, 5), scroll_parsed.value.command.scroll.amount);
+}
+
+test "response round-trip: session_created" {
+    const allocator = std.testing.allocator;
+    const json = try serialize(allocator, Response{
+        .id = "r1",
+        .success = true,
+        .result = .{ .session_created = .{
+            .session_id = "abc-123",
+            .message = "Session created",
+            .name = "editor",
+            .shell = "/bin/zsh",
+            .cols = 80,
+            .rows = 24,
+        } },
+    });
+    defer allocator.free(json);
+
+    var parsed = try parseResponse(allocator, json);
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.success);
+    const sc = parsed.value.result.?.session_created;
+    try std.testing.expectEqualStrings("abc-123", sc.session_id);
+    try std.testing.expectEqualStrings("editor", sc.name.?);
+    try std.testing.expectEqual(@as(u16, 80), sc.cols.?);
+}
+
+test "response round-trip: error" {
+    const allocator = std.testing.allocator;
+    const json = try serialize(allocator, Response{
+        .id = "r2",
+        .success = false,
+        .@"error" = .{ .code = .session_not_found, .message = "Session not found" },
+    });
+    defer allocator.free(json);
+
+    var parsed = try parseResponse(allocator, json);
+    defer parsed.deinit();
+    try std.testing.expect(!parsed.value.success);
+    try std.testing.expectEqualStrings("Session not found", parsed.value.@"error".?.message);
+    try std.testing.expectEqual(ErrorCode.session_not_found, parsed.value.@"error".?.code);
+}
+
+test "response round-trip: wait result" {
+    const allocator = std.testing.allocator;
+    const json = try serialize(allocator, Response{
+        .id = "r3",
+        .success = true,
+        .result = .{ .wait = .{ .found = true, .elapsed_ms = 150 } },
+    });
+    defer allocator.free(json);
+
+    var parsed = try parseResponse(allocator, json);
+    defer parsed.deinit();
+    const w = parsed.value.result.?.wait;
+    try std.testing.expect(w.found);
+    try std.testing.expectEqual(@as(u64, 150), w.elapsed_ms);
+}
+
+test "response round-trip: event" {
+    const allocator = std.testing.allocator;
+
+    // Output event
+    const json = try serialize(allocator, Response{
+        .id = "r4",
+        .success = true,
+        .result = .{ .event = .{ .type = .output, .content = "$ ls\n" } },
+    });
+    defer allocator.free(json);
+    var parsed = try parseResponse(allocator, json);
+    defer parsed.deinit();
+    const ev = parsed.value.result.?.event;
+    try std.testing.expectEqual(EventType.output, ev.type);
+    try std.testing.expectEqualStrings("$ ls\n", ev.content.?);
+
+    // Exit event
+    const exit_json = try serialize(allocator, Response{
+        .id = "r5",
+        .success = true,
+        .result = .{ .event = .{ .type = .exit, .exit_code = 0 } },
+    });
+    defer allocator.free(exit_json);
+    var exit_parsed = try parseResponse(allocator, exit_json);
+    defer exit_parsed.deinit();
+    try std.testing.expectEqual(EventType.exit, exit_parsed.value.result.?.event.type);
+    try std.testing.expectEqual(@as(?u8, 0), exit_parsed.value.result.?.event.exit_code);
+}

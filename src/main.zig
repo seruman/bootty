@@ -113,10 +113,17 @@ fn runClient(
 
     // Watch is special: it streams events instead of a single response
     if (std.mem.eql(u8, command, "watch")) {
+        if (hasHelpFlag(args)) {
+            try printSubcommandHelp("watch");
+            return;
+        }
         return runWatch(allocator, &client, args, json_output);
     }
 
-    var parsed = try dispatchCommand(allocator, &client, command, args);
+    var parsed = dispatchCommand(allocator, &client, command, args) catch |err| {
+        if (err == error.HelpRequested) return;
+        return err;
+    };
     defer parsed.deinit();
 
     if (json_output) {
@@ -140,6 +147,12 @@ fn dispatchCommand(
     command: []const u8,
     args: []const []const u8,
 ) !ParsedResponse {
+    // Check for per-subcommand --help before dispatching
+    if (hasHelpFlag(args)) {
+        try printSubcommandHelp(command);
+        return error.HelpRequested;
+    }
+
     if (std.mem.eql(u8, command, "spawn")) {
         return handleSpawn(allocator, client, args);
     } else if (std.mem.eql(u8, command, "type")) {
@@ -859,6 +872,263 @@ const usage_commands =
     \\  bootty wait "Ready" --timeout 5000
     \\  bootty scroll up 5
     \\  bootty kill editor
+    \\
+;
+
+fn hasHelpFlag(args: []const []const u8) bool {
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return true;
+    }
+    return false;
+}
+
+fn printSubcommandHelp(command: []const u8) !void {
+    var buf: [4096]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&buf);
+    const stdout = &stdout_writer.interface;
+    try stdout.writeAll(subcommandHelp(command));
+    try stdout.flush();
+}
+
+fn subcommandHelp(command: []const u8) []const u8 {
+    if (std.mem.eql(u8, command, "spawn")) return help_spawn;
+    if (std.mem.eql(u8, command, "type")) return help_type;
+    if (std.mem.eql(u8, command, "key")) return help_key;
+    if (std.mem.eql(u8, command, "screenshot")) return help_screenshot;
+    if (std.mem.eql(u8, command, "wait")) return help_wait;
+    if (std.mem.eql(u8, command, "resize")) return help_resize;
+    if (std.mem.eql(u8, command, "click")) return help_click;
+    if (std.mem.eql(u8, command, "drag")) return help_drag;
+    if (std.mem.eql(u8, command, "scroll")) return help_scroll;
+    if (std.mem.eql(u8, command, "watch")) return help_watch;
+    if (std.mem.eql(u8, command, "signal")) return help_signal;
+    if (std.mem.eql(u8, command, "info")) return help_info;
+    if (std.mem.eql(u8, command, "kill")) return help_kill;
+    if (std.mem.eql(u8, command, "list")) return help_list;
+    if (std.mem.eql(u8, command, "shutdown")) return help_shutdown;
+    return "Unknown command. Run 'bootty --help' for usage.\n";
+}
+
+const help_spawn =
+    \\Usage: bootty spawn [shell] [args...]
+    \\
+    \\Create a new terminal session.
+    \\
+    \\Options:
+    \\  --name, -n <name>    Session name (default: auto-generated)
+    \\  --cols, -c <cols>    Terminal width (default: 80)
+    \\  --rows, -r <rows>    Terminal height (default: 24)
+    \\  --cwd, -d <path>     Working directory
+    \\  --env <KEY=VALUE>    Set environment variable (repeatable)
+    \\
+    \\Examples:
+    \\  bootty spawn
+    \\  bootty spawn bash
+    \\  bootty spawn --name editor vim file.txt
+    \\  bootty spawn --cols 120 --rows 40 --env TERM=xterm
+    \\
+;
+
+const help_type =
+    \\Usage: bootty type <text>
+    \\
+    \\Send text input to a terminal session.
+    \\
+    \\Options:
+    \\  --session, -s <id>   Target session (default: first session)
+    \\  --paste, -p          Wrap in bracketed paste sequences
+    \\  --stdin              Read text from stdin
+    \\
+    \\Examples:
+    \\  bootty type "ls -la"
+    \\  bootty type --paste "multi\nline\ntext"
+    \\  echo "hello" | bootty type --stdin
+    \\
+;
+
+const help_key =
+    \\Usage: bootty key <key>...
+    \\
+    \\Send key presses to a terminal session.
+    \\
+    \\Options:
+    \\  --session, -s <id>   Target session
+    \\
+    \\Examples:
+    \\  bootty key Enter
+    \\  bootty key Ctrl+C
+    \\  bootty key Up Up Enter
+    \\  bootty key Alt+F4
+    \\
+;
+
+const help_screenshot =
+    \\Usage: bootty screenshot
+    \\
+    \\Capture the terminal screen contents.
+    \\
+    \\Options:
+    \\  --session, -s <id>   Target session
+    \\  --format, -f <fmt>   Output format: text, vt, html, json (default: text)
+    \\
+    \\Examples:
+    \\  bootty screenshot
+    \\  bootty screenshot --format html > output.html
+    \\  bootty screenshot -f json
+    \\
+;
+
+const help_wait =
+    \\Usage: bootty wait <pattern>
+    \\
+    \\Wait for text to appear on the terminal screen.
+    \\Exit code 0 if found, 1 if timed out.
+    \\
+    \\Options:
+    \\  --session, -s <id>   Target session
+    \\  --regex, -e          Use regex matching
+    \\  --timeout, -t <ms>   Timeout in milliseconds (default: 30000)
+    \\  --row <n>            Only check specific row (0-indexed)
+    \\
+    \\Examples:
+    \\  bootty wait "$"
+    \\  bootty wait --regex "error|warning" --timeout 5000
+    \\  bootty wait --row 0 "title"
+    \\
+;
+
+const help_resize =
+    \\Usage: bootty resize <cols> <rows>
+    \\
+    \\Resize the terminal to the specified dimensions.
+    \\
+    \\Options:
+    \\  --session, -s <id>   Target session
+    \\
+    \\Examples:
+    \\  bootty resize 120 40
+    \\  bootty resize -s editor 80 24
+    \\
+;
+
+const help_click =
+    \\Usage: bootty click <row> <col>
+    \\
+    \\Click at a position in the terminal.
+    \\
+    \\Options:
+    \\  --session, -s <id>   Target session
+    \\  --button, -b <btn>   Button: left, right, middle (default: left)
+    \\  --shift              With Shift modifier
+    \\  --ctrl               With Ctrl modifier
+    \\  --alt                With Alt modifier
+    \\
+    \\Examples:
+    \\  bootty click 5 10
+    \\  bootty click --button right 0 0
+    \\  bootty click --ctrl 3 15
+    \\
+;
+
+const help_drag =
+    \\Usage: bootty drag <r1> <c1> <r2> <c2>
+    \\
+    \\Drag from (r1,c1) to (r2,c2) in the terminal.
+    \\
+    \\Options:
+    \\  --session, -s <id>   Target session
+    \\
+    \\Examples:
+    \\  bootty drag 0 0 0 20
+    \\  bootty drag -s editor 5 0 10 40
+    \\
+;
+
+const help_scroll =
+    \\Usage: bootty scroll <up|down> [amount]
+    \\
+    \\Scroll the terminal up or down.
+    \\
+    \\Options:
+    \\  --session, -s <id>   Target session
+    \\
+    \\Examples:
+    \\  bootty scroll up
+    \\  bootty scroll down 5
+    \\
+;
+
+const help_watch =
+    \\Usage: bootty watch [session]
+    \\
+    \\Stream events from a session (output changes, process exit).
+    \\Events are printed as they occur until the process exits.
+    \\
+    \\Options:
+    \\  --session, -s <id>   Target session
+    \\
+    \\Examples:
+    \\  bootty watch
+    \\  bootty watch editor
+    \\  bootty --json watch
+    \\
+;
+
+const help_signal =
+    \\Usage: bootty signal <signal> [session]
+    \\
+    \\Send a signal to the session's process.
+    \\Accepts signal names (TERM, KILL, HUP) or numbers (15, 9, 1).
+    \\
+    \\Options:
+    \\  --session, -s <id>   Target session
+    \\
+    \\Examples:
+    \\  bootty signal TERM
+    \\  bootty signal 9 editor
+    \\  bootty signal SIGHUP
+    \\
+;
+
+const help_info =
+    \\Usage: bootty info [session]
+    \\
+    \\Show detailed information about a session.
+    \\
+    \\Options:
+    \\  --session, -s <id>   Target session
+    \\
+    \\Examples:
+    \\  bootty info
+    \\  bootty info editor
+    \\
+;
+
+const help_kill =
+    \\Usage: bootty kill [session]
+    \\
+    \\Close a terminal session.
+    \\
+    \\Options:
+    \\  --session, -s <id>   Target session
+    \\
+    \\Examples:
+    \\  bootty kill
+    \\  bootty kill editor
+    \\
+;
+
+const help_list =
+    \\Usage: bootty list
+    \\
+    \\List all active terminal sessions.
+    \\
+;
+
+const help_shutdown =
+    \\Usage: bootty shutdown
+    \\
+    \\Stop the bootty daemon and close all sessions.
     \\
 ;
 

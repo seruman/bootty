@@ -226,7 +226,7 @@ pub fn freeResponse(allocator: Allocator, response: *Response) void {
             .wait => |w| {
                 if (w.matched_text) |mt| allocator.free(mt);
             },
-            else => {},
+            .ok, .screenshot_begin, .screenshot_end => {},
         }
     }
 }

@@ -284,6 +284,7 @@ pub fn encodeMouse(
             return len;
         },
         .x10 => {
+            if (buf.len < 6) return null;
             buf[0] = 0x1b;
             buf[1] = '[';
             buf[2] = 'M';

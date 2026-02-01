@@ -129,6 +129,7 @@ fn handleSpawn(allocator: Allocator, client: *Client, args: []const []const u8) 
     var rows: ?u16 = null;
     var cwd: ?[]const u8 = null;
     var cmd_args: ?[]const []const u8 = null;
+    defer if (cmd_args) |ca| allocator.free(ca);
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -165,7 +166,7 @@ fn handleSpawn(allocator: Allocator, client: *Client, args: []const []const u8) 
 
 fn handleType(client: *Client, args: []const []const u8) !ParsedResponse {
     var session: ?[]const u8 = null;
-    var text: ?[]const u8 = null;
+    var text_start: ?usize = null;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -176,16 +177,26 @@ fn handleType(client: *Client, args: []const []const u8) !ParsedResponse {
             if (i >= args.len) return error.MissingArgument;
             session = args[i];
         } else if (!std.mem.startsWith(u8, arg, "-")) {
-            text = arg;
+            text_start = i;
+            break;
         }
     }
 
-    if (text == null) {
+    if (text_start == null) {
         std.debug.print("Error: No text specified\n", .{});
         return error.MissingArgument;
     }
 
-    return client.sendText(session, text.?);
+    // Single word: send directly without allocation
+    const positionals = args[text_start.?..];
+    if (positionals.len == 1) {
+        return client.sendText(session, positionals[0]);
+    }
+
+    // Multiple words: join with spaces
+    const text = try std.mem.join(client.allocator, " ", positionals);
+    defer client.allocator.free(text);
+    return client.sendText(session, text);
 }
 
 fn handleKey(allocator: Allocator, client: *Client, args: []const []const u8) !ParsedResponse {
@@ -312,10 +323,15 @@ fn handleResize(client: *Client, args: []const []const u8) !ParsedResponse {
 fn handleKill(client: *Client, args: []const []const u8) !ParsedResponse {
     var session: ?[]const u8 = null;
 
-    for (args) |arg| {
-        if (!std.mem.startsWith(u8, arg, "-")) {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--session") or std.mem.eql(u8, arg, "-s")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            session = args[i];
+        } else if (!std.mem.startsWith(u8, arg, "-")) {
             session = arg;
-            break;
         }
     }
 
@@ -408,7 +424,7 @@ fn handleScroll(client: *Client, args: []const []const u8) !ParsedResponse {
     return client.scroll(session, direction.?, amount);
 }
 
-fn printResponse(allocator: Allocator, response: protocol.Response) !void {
+fn printResponse(_: Allocator, response: protocol.Response) !void {
     var buf: [4096]u8 = undefined;
     var stdout_writer = std.fs.File.stdout().writer(&buf);
     const stdout = &stdout_writer.interface;
@@ -465,7 +481,6 @@ fn printResponse(allocator: Allocator, response: protocol.Response) !void {
     }
 
     try stdout.flush();
-    _ = allocator;
 }
 
 fn printUsage() !void {

@@ -149,6 +149,8 @@ fn dispatchCommand(
         return handleResize(client, args);
     } else if (std.mem.eql(u8, command, "kill")) {
         return handleKill(client, args);
+    } else if (std.mem.eql(u8, command, "info")) {
+        return handleInfo(client, args);
     } else if (std.mem.eql(u8, command, "list")) {
         return client.listSessions();
     } else if (std.mem.eql(u8, command, "click")) {
@@ -380,6 +382,24 @@ fn handleKill(client: *Client, args: []const []const u8) !ParsedResponse {
     return client.closeSession(session);
 }
 
+fn handleInfo(client: *Client, args: []const []const u8) !ParsedResponse {
+    var session: ?[]const u8 = null;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--session") or std.mem.eql(u8, arg, "-s")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            session = args[i];
+        } else if (!std.mem.startsWith(u8, arg, "-")) {
+            session = arg;
+        }
+    }
+
+    return client.sessionInfo(session);
+}
+
 fn handleClick(client: *Client, args: []const []const u8) !ParsedResponse {
     var session: ?[]const u8 = null;
     var row: ?u16 = null;
@@ -511,6 +531,22 @@ fn printResponse(response: protocol.Response) !void {
             .screenshot_chunk,
             .screenshot_end,
             => {},
+            .session_detail => |d| {
+                try stdout.print("Session: {s}\n", .{d.id});
+                if (d.name) |name| {
+                    try stdout.print("  Name:    {s}\n", .{name});
+                }
+                try stdout.print("  Command: {s}\n", .{d.command});
+                try stdout.print("  Size:    {d}x{d}\n", .{ d.cols, d.rows });
+                try stdout.print("  Cursor:  ({d},{d})\n", .{ d.cursor.row, d.cursor.col });
+                try stdout.print("  Alive:   {}\n", .{d.alive});
+                if (d.pid) |pid| {
+                    try stdout.print("  PID:     {d}\n", .{pid});
+                }
+                if (d.exit_code) |code| {
+                    try stdout.print("  Exit:    {d}\n", .{code});
+                }
+            },
             .sessions => |sessions| {
                 if (sessions.len == 0) {
                     try stdout.print("No active sessions\n", .{});
@@ -593,6 +629,7 @@ fn printUsage() !void {
         \\  scroll <up|down> [amount]  Scroll the terminal
         \\    --session, -s <id>     Target session
         \\
+        \\  info [session]            Show session details
         \\  kill [session]           Close a session
         \\  list                     List active sessions
         \\  shutdown                 Stop the daemon

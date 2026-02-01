@@ -41,6 +41,7 @@ pub const Pty = struct {
     master_fd: posix.fd_t,
     slave_fd: posix.fd_t,
     child_pid: ?posix.pid_t = null,
+    exit_status: ?u32 = null,
     rows: u16,
     cols: u16,
     slave_name: [128]u8 = [_]u8{0} ** 128,
@@ -308,12 +309,25 @@ pub const Pty = struct {
             const result = posix.waitpid(pid, std.c.W.NOHANG);
             if (result.pid != 0) {
                 log.info("Child {d} exited with status {d}", .{ pid, result.status });
+                self.exit_status = result.status;
                 self.child_pid = null;
                 return true;
             }
             return false;
         }
         return true;
+    }
+
+    /// Get exit code from exit status (only valid after hasExited returns true)
+    pub fn exitCode(self: *const Pty) ?u8 {
+        const status = self.exit_status orelse return null;
+        // Extract exit code: bits 8-15 for normal exit
+        if (status & 0x7f == 0) {
+            return @intCast((status >> 8) & 0xff);
+        }
+        // Killed by signal: return 128 + signal
+        const sig: u8 = @intCast(status & 0x7f);
+        return sig +| 128;
     }
 
     /// Kill the child process

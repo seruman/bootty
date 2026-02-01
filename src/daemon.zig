@@ -308,6 +308,7 @@ pub const Daemon = struct {
             .wait => |params| self.handleWait(request.id, params),
             .scroll => |params| self.handleScroll(request.id, params),
             .close => |params| self.handleClose(request.id, params),
+            .info => |params| self.handleInfo(request.id, params),
             .list => self.handleList(request.id),
             .shutdown => self.handleShutdown(request.id),
         };
@@ -676,6 +677,18 @@ pub const Daemon = struct {
             .id = id,
             .success = true,
             .result = .{ .ok = "Session closed" },
+        };
+    }
+
+    fn handleInfo(self: *Daemon, id: []const u8, params: protocol.InfoParams) protocol.Response {
+        const detail = self.sessions.getInfo(self.allocator, params.session) catch {
+            return errorResponse(id, .session_not_found, "Session not found");
+        };
+
+        return .{
+            .id = id,
+            .success = true,
+            .result = .{ .session_detail = detail },
         };
     }
 

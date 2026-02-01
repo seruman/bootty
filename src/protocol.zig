@@ -19,6 +19,7 @@ pub const Command = union(enum) {
     wait: WaitParams,
     scroll: ScrollParams,
     close: CloseParams,
+    info: InfoParams,
     list: void,
     shutdown: void,
 };
@@ -89,6 +90,10 @@ pub const CloseParams = struct {
     session: ?[]const u8 = null,
 };
 
+pub const InfoParams = struct {
+    session: ?[]const u8 = null,
+};
+
 pub const ScrollParams = struct {
     session: ?[]const u8 = null,
     direction: ScrollDirection,
@@ -115,6 +120,7 @@ pub const Result = union(enum) {
     screenshot_chunk: ScreenshotChunk,
     screenshot_end: ScreenshotEnd,
     sessions: []const SessionInfo,
+    session_detail: SessionDetail,
     wait: WaitResult,
     ok: []const u8,
 };
@@ -163,6 +169,19 @@ pub const SessionInfo = struct {
     created_at: i64,
     cols: u16,
     rows: u16,
+};
+
+pub const SessionDetail = struct {
+    id: []const u8,
+    name: ?[]const u8,
+    command: []const u8,
+    created_at: i64,
+    cols: u16,
+    rows: u16,
+    pid: ?i32,
+    alive: bool,
+    cursor: CursorPosition,
+    exit_code: ?u8 = null,
 };
 
 pub const WaitResult = struct {
@@ -222,6 +241,11 @@ pub fn freeResponse(allocator: Allocator, response: *Response) void {
                     allocator.free(s.command);
                 }
                 allocator.free(sessions);
+            },
+            .session_detail => |sd| {
+                allocator.free(sd.id);
+                if (sd.name) |n| allocator.free(n);
+                allocator.free(sd.command);
             },
             .wait => |w| {
                 if (w.matched_text) |mt| allocator.free(mt);

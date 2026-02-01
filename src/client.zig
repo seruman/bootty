@@ -414,6 +414,14 @@ pub const Client = struct {
         });
     }
 
+    pub fn sessionInfo(self: *Client, session: ?[]const u8) !ParsedResponse {
+        return self.request(.{
+            .info = .{
+                .session = session,
+            },
+        });
+    }
+
     pub fn listSessions(self: *Client) !ParsedResponse {
         return self.request(.{ .list = {} });
     }

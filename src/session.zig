@@ -16,6 +16,7 @@ pub const Session = struct {
     terminal: Terminal,
     pty: Pty,
     allocator: Allocator,
+    exit_code: ?u8 = null,
 
     // Background reader thread state
     read_thread: ?std.Thread = null,
@@ -451,6 +452,40 @@ pub const SessionManager = struct {
         };
 
         return self.sessions.get(id) orelse error.SessionNotFound;
+    }
+
+    /// Get detailed info for a single session
+    pub fn getInfo(self: *SessionManager, allocator: Allocator, identifier: ?[]const u8) !protocol.SessionDetail {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const session = try self.resolveUnlocked(identifier);
+        const id_str = session.id.toString();
+
+        session.terminal_mutex.lock();
+        const cols = session.terminal.cols;
+        const rows = session.terminal.rows;
+        const cursor_y = session.terminal.inner.screens.active.cursor.y;
+        const cursor_x = session.terminal.inner.screens.active.cursor.x;
+        session.terminal_mutex.unlock();
+
+        const alive = !session.pty.hasExited();
+
+        return .{
+            .id = try allocator.dupe(u8, &id_str),
+            .name = if (session.name) |n| try allocator.dupe(u8, n) else null,
+            .command = try allocator.dupe(u8, session.command),
+            .created_at = session.created_at,
+            .cols = cols,
+            .rows = rows,
+            .pid = session.pty.child_pid,
+            .alive = alive,
+            .cursor = .{
+                .row = @intCast(cursor_y),
+                .col = @intCast(cursor_x),
+            },
+            .exit_code = session.pty.exitCode(),
+        };
     }
 
     /// List all sessions

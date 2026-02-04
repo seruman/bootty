@@ -6,7 +6,7 @@ ghostty-vt terminal emulator. It exposes a small JSON protocol over a
 Unix socket so other tools can drive TUI apps and capture screen output.
 
 > [!NOTE]
-> This project is built with the help of LLMs.
+> This project is almost entirely built with LLMs, used as a learning exercise. Use it with a hefty grain of salt.
 
 Quick start
 -----------

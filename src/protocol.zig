@@ -35,10 +35,19 @@ pub const SpawnParams = struct {
     env: ?[]const []const u8 = null,
 };
 
+pub const KeyEventParams = struct {
+    key: ?[]const u8 = null,
+    code: ?[]const u8 = null,
+    shiftKey: bool = false,
+    ctrlKey: bool = false,
+    altKey: bool = false,
+    metaKey: bool = false,
+};
+
 pub const SendParams = struct {
     session: ?[]const u8 = null,
     text: ?[]const u8 = null,
-    keys: ?[]const []const u8 = null,
+    keys: ?[]const KeyEventParams = null,
     mouse: ?MouseEvent = null,
 };
 
@@ -324,6 +333,29 @@ test "request round-trip: send text" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings("hello\n", parsed.value.command.send.text.?);
     try std.testing.expectEqualStrings("abc", parsed.value.command.send.session.?);
+}
+
+test "request round-trip: send keys" {
+    const allocator = std.testing.allocator;
+    const json = try serialize(allocator, Request{
+        .id = "t2-keys",
+        .command = .{ .send = .{ .session = "abc", .keys = &.{
+            .{ .key = ":" },
+            .{ .key = "", .code = "Enter" },
+            .{ .key = "c", .ctrlKey = true },
+        } } },
+    });
+    defer allocator.free(json);
+
+    var parsed = try parseRequest(allocator, json);
+    defer parsed.deinit();
+
+    const keys = parsed.value.command.send.keys.?;
+    try std.testing.expectEqualStrings(":", keys[0].key.?);
+    try std.testing.expect(keys[0].code == null);
+    try std.testing.expectEqualStrings("Enter", keys[1].code.?);
+    try std.testing.expectEqualStrings("", keys[1].key.?);
+    try std.testing.expect(keys[2].ctrlKey);
 }
 
 test "request round-trip: wait with regex and row" {

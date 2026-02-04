@@ -278,7 +278,7 @@ fn handleType(allocator: Allocator, client: *Client, args: []const []const u8) !
 
 fn handleKey(allocator: Allocator, client: *Client, args: []const []const u8) !ParsedResponse {
     var session: ?[]const u8 = null;
-    var keys = std.array_list.Managed([]const u8).init(allocator);
+    var keys = std.array_list.Managed(protocol.KeyEventParams).init(allocator);
     defer keys.deinit();
 
     var i: usize = 0;
@@ -288,7 +288,11 @@ fn handleKey(allocator: Allocator, client: *Client, args: []const []const u8) !P
             i += 1;
             if (i < args.len) session = args[i];
         } else if (!std.mem.startsWith(u8, arg, "-")) {
-            try keys.append(arg);
+            const parsed = parseKeyArg(arg) orelse {
+                std.debug.print("Error: Invalid key '{s}'\n", .{arg});
+                return error.InvalidArgument;
+            };
+            try keys.append(parsed);
         }
     }
 
@@ -298,6 +302,101 @@ fn handleKey(allocator: Allocator, client: *Client, args: []const []const u8) !P
     }
 
     return client.sendKeys(session, keys.items);
+}
+
+const cli_key_map = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "Enter", "Enter" },
+    .{ "Return", "Enter" },
+    .{ "Tab", "Tab" },
+    .{ "Backspace", "Backspace" },
+    .{ "Escape", "Escape" },
+    .{ "Esc", "Escape" },
+    .{ "Space", "Space" },
+    .{ "Delete", "Delete" },
+    .{ "Insert", "Insert" },
+    .{ "Home", "Home" },
+    .{ "End", "End" },
+    .{ "PageUp", "PageUp" },
+    .{ "PageDown", "PageDown" },
+    .{ "Up", "ArrowUp" },
+    .{ "ArrowUp", "ArrowUp" },
+    .{ "Down", "ArrowDown" },
+    .{ "ArrowDown", "ArrowDown" },
+    .{ "Left", "ArrowLeft" },
+    .{ "ArrowLeft", "ArrowLeft" },
+    .{ "Right", "ArrowRight" },
+    .{ "ArrowRight", "ArrowRight" },
+    .{ "F1", "F1" },
+    .{ "F2", "F2" },
+    .{ "F3", "F3" },
+    .{ "F4", "F4" },
+    .{ "F5", "F5" },
+    .{ "F6", "F6" },
+    .{ "F7", "F7" },
+    .{ "F8", "F8" },
+    .{ "F9", "F9" },
+    .{ "F10", "F10" },
+    .{ "F11", "F11" },
+    .{ "F12", "F12" },
+});
+
+fn parseKeyArg(arg: []const u8) ?protocol.KeyEventParams {
+    var shift = false;
+    var ctrl = false;
+    var alt = false;
+    var meta = false;
+
+    var iter = std.mem.splitScalar(u8, arg, '+');
+    var parts: [6][]const u8 = undefined;
+    var part_count: usize = 0;
+
+    while (iter.next()) |part| {
+        if (part_count >= parts.len) return null;
+        parts[part_count] = part;
+        part_count += 1;
+    }
+
+    if (part_count == 0) return null;
+    const key_part = parts[part_count - 1];
+    if (key_part.len == 0) return null;
+
+    for (parts[0 .. part_count - 1]) |mod| {
+        if (eqlIgnoreCase(mod, "Ctrl") or eqlIgnoreCase(mod, "Control")) {
+            ctrl = true;
+        } else if (eqlIgnoreCase(mod, "Alt") or eqlIgnoreCase(mod, "Option") or eqlIgnoreCase(mod, "Meta")) {
+            alt = true;
+        } else if (eqlIgnoreCase(mod, "Shift")) {
+            shift = true;
+        } else if (eqlIgnoreCase(mod, "Super") or eqlIgnoreCase(mod, "Cmd") or eqlIgnoreCase(mod, "Command")) {
+            meta = true;
+        } else {
+            return null;
+        }
+    }
+
+    if (cli_key_map.get(key_part)) |code| {
+        return .{
+            .key = "",
+            .code = code,
+            .shiftKey = shift,
+            .ctrlKey = ctrl,
+            .altKey = alt,
+            .metaKey = meta,
+        };
+    }
+
+    return .{
+        .key = key_part,
+        .code = null,
+        .shiftKey = shift,
+        .ctrlKey = ctrl,
+        .altKey = alt,
+        .metaKey = meta,
+    };
+}
+
+fn eqlIgnoreCase(a: []const u8, b: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(a, b);
 }
 
 fn handleScreenshot(client: *Client, args: []const []const u8) !ParsedResponse {

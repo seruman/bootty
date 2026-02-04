@@ -420,11 +420,29 @@ pub const Daemon = struct {
             opts.macos_option_as_alt = .true;
             var buf: [32]u8 = undefined;
 
-            for (keys) |key| {
-                if (input.encodeKey(key, opts, &buf)) |seq| {
+            for (keys) |key_event| {
+                const key_text = key_event.key orelse "";
+                if (key_text.len == 0 and key_event.code == null) {
+                    return errorResponse(id, .invalid_input, "Key event must include key or code");
+                }
+
+                const event: input.KeyEventInput = .{
+                    .key = key_text,
+                    .code = key_event.code,
+                    .mods = .{
+                        .shift = key_event.shiftKey,
+                        .ctrl = key_event.ctrlKey,
+                        .alt = key_event.altKey,
+                        .super = key_event.metaKey,
+                    },
+                };
+
+                if (input.encodeKeyEvent(event, opts, &buf)) |seq| {
                     guard.session.pty.write(seq) catch {
                         return errorResponse(id, .internal, "Failed to write to PTY");
                     };
+                } else {
+                    return errorResponse(id, .invalid_input, "Invalid key event");
                 }
             }
         }

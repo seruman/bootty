@@ -17,7 +17,8 @@ bootty spawn --name editor
 bootty type "vim file.txt"
 bootty key Enter
 bootty screenshot
-bootty key : q ! Enter
+bootty type ":q!"
+bootty key Enter
 bootty kill editor
 ```
 
@@ -79,7 +80,9 @@ processed through the terminal's key encoder, respecting active modes
 
 Supported key names: `Enter`, `Escape` (`Esc`), `Tab`, `Backspace`,
 `Space`, `Delete`, `Insert`, `Home`, `End`, `PageUp`, `PageDown`,
-`Up`, `Down`, `Left`, `Right`, `F1`-`F12`, and single characters.
+`Up`, `Down`, `Left`, `Right`, `F1`-`F12`. Single characters are sent as
+UTF-8 text, so punctuation like `:` works too (quote `!` in shells that
+use history expansion).
 
 Modifiers are joined with `+`:
 
@@ -88,7 +91,8 @@ bootty key Ctrl+C
 bootty key Ctrl+Shift+A
 bootty key Alt+Enter
 bootty key Shift+Up
-bootty key : q a Enter       # four separate key presses
+bootty key : q Enter         # three separate key presses
+bootty type ":q!"            # send text directly
 ```
 
 ### screenshot

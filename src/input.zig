@@ -40,47 +40,24 @@ pub fn encodeText(allocator: std.mem.Allocator, text: []const u8) !EncodeResult 
     return .{ .text = result, .owned = true };
 }
 
-/// Encode a key string (e.g. "Enter", "Ctrl+C", "Up") using ghostty-vt's
-/// encoder, which respects all active terminal modes.
-/// Caller should obtain opts via KeyEncodeOptions.fromTerminal() while
-/// holding the terminal lock, then pass them here.
-pub fn encodeKey(
-    key_str: []const u8,
+pub const KeyEventInput = struct {
+    key: []const u8,
+    code: ?[]const u8 = null,
+    mods: KeyMods = .{},
+};
+
+/// Encode a key event using ghostty-vt's encoder, which respects all active
+/// terminal modes. Caller should obtain opts via KeyEncodeOptions.fromTerminal()
+/// while holding the terminal lock, then pass them here.
+pub fn encodeKeyEvent(
+    event: KeyEventInput,
     opts: KeyEncodeOptions,
     buf: []u8,
 ) ?[]const u8 {
-    const parsed = parseKeyString(key_str) orelse return null;
-
-    // utf8_buf must live on this stack frame because the KeyEvent's
-    // utf8 slice points into it. We rebuild it here so the pointer
-    // is valid when ghostty reads it during encoding.
-    var utf8_buf: [4]u8 = undefined;
-    var utf8: []const u8 = "";
-
-    if (parsed.codepoint != 0) {
-        const len = std.unicode.utf8Encode(parsed.codepoint, &utf8_buf) catch 0;
-        if (len > 0) {
-            utf8 = utf8_buf[0..len];
-            if (parsed.mods.shift and parsed.codepoint >= 'a' and parsed.codepoint <= 'z') {
-                utf8_buf[0] = @intCast(parsed.codepoint - 'a' + 'A');
-            }
-        }
-    }
-
-    const event: KeyEvent = .{
-        .action = .press,
-        .key = parsed.key,
-        .mods = parsed.mods,
-        .consumed_mods = if (parsed.mods.shift and parsed.codepoint >= 'a' and parsed.codepoint <= 'z')
-            .{ .shift = true }
-        else
-            .{},
-        .utf8 = utf8,
-        .unshifted_codepoint = parsed.codepoint,
-    };
+    const key_event = buildKeyEvent(event) orelse return null;
 
     var writer: std.Io.Writer = .fixed(buf);
-    ghostty.input.encodeKey(&writer, event, opts) catch |err| {
+    ghostty.input.encodeKey(&writer, key_event, opts) catch |err| {
         log.warn("key encode failed: {}", .{err});
         return null;
     };
@@ -90,162 +67,49 @@ pub fn encodeKey(
     return encoded;
 }
 
-/// Intermediate result from parsing a key string — no slices into
-/// stack-local buffers, only value types.
-const ParsedKey = struct {
-    key: Key,
-    mods: KeyMods,
-    codepoint: u21,
-};
+fn buildKeyEvent(input: KeyEventInput) ?KeyEvent {
+    if (input.key.len == 0 and input.code == null) return null;
 
-/// Parse a key string like "Ctrl+Shift+A" or "Up" into components.
-fn parseKeyString(combo: []const u8) ?ParsedKey {
-    var shift = false;
-    var ctrl = false;
-    var alt = false;
-    var key_part: []const u8 = combo;
-
-    // Split on '+' to extract modifiers and key name
-    var iter = std.mem.splitScalar(u8, combo, '+');
-    var parts: [4][]const u8 = undefined;
-    var part_count: usize = 0;
-
-    while (iter.next()) |part| {
-        if (part_count >= parts.len) return null;
-        parts[part_count] = part;
-        part_count += 1;
+    // Keep our mapping aligned with Prise's W3C key parsing logic
+    // (prise/src/key_parse.zig) so ghostty-vt sees consistent key events.
+    var key_enum: Key = .unidentified;
+    if (input.code) |code| {
+        key_enum = Key.fromW3C(code) orelse return null;
     }
 
-    if (part_count == 0) return null;
+    const utf8 = input.key;
+    const utf8_codepoint = firstCodepoint(utf8);
 
-    key_part = parts[part_count - 1];
-
-    for (parts[0 .. part_count - 1]) |mod| {
-        if (eqlIgnoreCase(mod, "Ctrl") or eqlIgnoreCase(mod, "Control")) {
-            ctrl = true;
-        } else if (eqlIgnoreCase(mod, "Alt") or eqlIgnoreCase(mod, "Meta")) {
-            alt = true;
-        } else if (eqlIgnoreCase(mod, "Shift")) {
-            shift = true;
-        }
+    var unshifted_codepoint: u21 = 0;
+    if (key_enum.codepoint()) |cp| {
+        unshifted_codepoint = cp;
+    } else if (utf8_codepoint != 0) {
+        unshifted_codepoint = utf8_codepoint;
     }
 
-    const key_enum = mapNameToKey(key_part) orelse return null;
+    if (input.mods.shift and utf8_codepoint >= 'A' and utf8_codepoint <= 'Z') {
+        unshifted_codepoint = std.ascii.toLower(@intCast(utf8_codepoint));
+    }
+
+    const shift_consumed = utf8.len > 0 and input.mods.shift and utf8_codepoint != 0 and
+        (input.code == null or unshifted_codepoint != utf8_codepoint);
 
     return .{
+        .action = .press,
         .key = key_enum,
-        .mods = .{ .shift = shift, .ctrl = ctrl, .alt = alt },
-        .codepoint = key_enum.codepoint() orelse 0,
+        .mods = input.mods,
+        .consumed_mods = .{ .shift = shift_consumed },
+        .utf8 = utf8,
+        .unshifted_codepoint = unshifted_codepoint,
     };
 }
 
-/// Case-insensitive comparison for ASCII strings
-fn eqlIgnoreCase(a: []const u8, b: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(a, b);
+fn firstCodepoint(utf8: []const u8) u21 {
+    if (utf8.len == 0) return 0;
+    const view = std.unicode.Utf8View.init(utf8) catch return 0;
+    var it = view.iterator();
+    return it.nextCodepoint() orelse 0;
 }
-
-/// Map bootty key names to ghostty Key enum values.
-/// Supports common names used in terminal automation protocols.
-fn mapNameToKey(name: []const u8) ?Key {
-    // Single printable character -> letter/digit/punctuation key
-    if (name.len == 1) {
-        const c = name[0];
-        return charToKey(c);
-    }
-
-    return key_name_map.get(name);
-}
-
-/// Map a single ASCII character to a ghostty Key
-inline fn charToKey(c: u8) ?Key {
-    return switch (c) {
-        'a', 'A' => .key_a,
-        'b', 'B' => .key_b,
-        'c', 'C' => .key_c,
-        'd', 'D' => .key_d,
-        'e', 'E' => .key_e,
-        'f', 'F' => .key_f,
-        'g', 'G' => .key_g,
-        'h', 'H' => .key_h,
-        'i', 'I' => .key_i,
-        'j', 'J' => .key_j,
-        'k', 'K' => .key_k,
-        'l', 'L' => .key_l,
-        'm', 'M' => .key_m,
-        'n', 'N' => .key_n,
-        'o', 'O' => .key_o,
-        'p', 'P' => .key_p,
-        'q', 'Q' => .key_q,
-        'r', 'R' => .key_r,
-        's', 'S' => .key_s,
-        't', 'T' => .key_t,
-        'u', 'U' => .key_u,
-        'v', 'V' => .key_v,
-        'w', 'W' => .key_w,
-        'x', 'X' => .key_x,
-        'y', 'Y' => .key_y,
-        'z', 'Z' => .key_z,
-        '0' => .digit_0,
-        '1' => .digit_1,
-        '2' => .digit_2,
-        '3' => .digit_3,
-        '4' => .digit_4,
-        '5' => .digit_5,
-        '6' => .digit_6,
-        '7' => .digit_7,
-        '8' => .digit_8,
-        '9' => .digit_9,
-        '-' => .minus,
-        '=' => .equal,
-        '[' => .bracket_left,
-        ']' => .bracket_right,
-        '\\' => .backslash,
-        ';' => .semicolon,
-        '\'' => .quote,
-        '`' => .backquote,
-        ',' => .comma,
-        '.' => .period,
-        '/' => .slash,
-        ' ' => .space,
-        else => null,
-    };
-}
-
-/// Named key string -> ghostty Key mapping
-const key_name_map = std.StaticStringMap(Key).initComptime(.{
-    // Navigation and editing
-    .{ "Enter", .enter },
-    .{ "Return", .enter },
-    .{ "Tab", .tab },
-    .{ "Backspace", .backspace },
-    .{ "Escape", .escape },
-    .{ "Esc", .escape },
-    .{ "Space", .space },
-    .{ "Delete", .delete },
-    .{ "Insert", .insert },
-    .{ "Home", .home },
-    .{ "End", .end },
-    .{ "PageUp", .page_up },
-    .{ "PageDown", .page_down },
-    // Arrow keys
-    .{ "Up", .arrow_up },
-    .{ "Down", .arrow_down },
-    .{ "Left", .arrow_left },
-    .{ "Right", .arrow_right },
-    // Function keys
-    .{ "F1", .f1 },
-    .{ "F2", .f2 },
-    .{ "F3", .f3 },
-    .{ "F4", .f4 },
-    .{ "F5", .f5 },
-    .{ "F6", .f6 },
-    .{ "F7", .f7 },
-    .{ "F8", .f8 },
-    .{ "F9", .f9 },
-    .{ "F10", .f10 },
-    .{ "F11", .f11 },
-    .{ "F12", .f12 },
-});
 
 /// Encode mouse event to escape sequence
 pub fn encodeMouse(
@@ -318,23 +182,47 @@ pub const Modifiers = struct {
 
 test "encode ctrl+c via ghostty" {
     var buf: [32]u8 = undefined;
-    const result = encodeKey("Ctrl+C", KeyEncodeOptions.default, &buf);
+    const result = encodeKeyEvent(.{ .key = "c", .mods = .{ .ctrl = true } }, KeyEncodeOptions.default, &buf);
     try std.testing.expect(result != null);
     try std.testing.expectEqualSlices(u8, "\x03", result.?);
 }
 
 test "encode enter via ghostty" {
     var buf: [32]u8 = undefined;
-    const result = encodeKey("Enter", KeyEncodeOptions.default, &buf);
+    const result = encodeKeyEvent(.{ .key = "", .code = "Enter" }, KeyEncodeOptions.default, &buf);
     try std.testing.expect(result != null);
     try std.testing.expectEqualSlices(u8, "\r", result.?);
+}
+
+test "encode punctuation via utf8" {
+    var buf: [32]u8 = undefined;
+    const result = encodeKeyEvent(.{ .key = ":" }, KeyEncodeOptions.default, &buf);
+    try std.testing.expect(result != null);
+    try std.testing.expectEqualSlices(u8, ":", result.?);
+}
+
+test "encode shifted letter via utf8" {
+    var buf: [32]u8 = undefined;
+    const result = encodeKeyEvent(.{ .key = "A", .mods = .{ .shift = true } }, KeyEncodeOptions.default, &buf);
+    try std.testing.expect(result != null);
+    try std.testing.expectEqualSlices(u8, "A", result.?);
+}
+
+test "encode alt letter via ghostty" {
+    var buf: [32]u8 = undefined;
+    var opts = KeyEncodeOptions.default;
+    opts.alt_esc_prefix = true;
+    opts.macos_option_as_alt = .true;
+    const result = encodeKeyEvent(.{ .key = "x", .mods = .{ .alt = true } }, opts, &buf);
+    try std.testing.expect(result != null);
+    try std.testing.expectEqualSlices(u8, "\x1bx", result.?);
 }
 
 test "encode arrow keys normal vs application mode" {
     var buf: [32]u8 = undefined;
 
     // Normal mode (default)
-    const normal = encodeKey("Up", KeyEncodeOptions.default, &buf);
+    const normal = encodeKeyEvent(.{ .key = "", .code = "ArrowUp" }, KeyEncodeOptions.default, &buf);
     try std.testing.expect(normal != null);
     try std.testing.expectEqualSlices(u8, "\x1b[A", normal.?);
 
@@ -342,7 +230,7 @@ test "encode arrow keys normal vs application mode" {
     var app_opts = KeyEncodeOptions.default;
     app_opts.cursor_key_application = true;
 
-    const app = encodeKey("Up", app_opts, &buf);
+    const app = encodeKeyEvent(.{ .key = "", .code = "ArrowUp" }, app_opts, &buf);
     try std.testing.expect(app != null);
     try std.testing.expectEqualSlices(u8, "\x1bOA", app.?);
 }

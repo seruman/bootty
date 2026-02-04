@@ -328,7 +328,7 @@ pub const Client = struct {
         });
     }
 
-    pub fn sendKeys(self: *Client, session: ?[]const u8, keys: []const []const u8) !ParsedResponse {
+    pub fn sendKeys(self: *Client, session: ?[]const u8, keys: []const protocol.KeyEventParams) !ParsedResponse {
         return self.request(.{
             .send = .{
                 .session = session,
@@ -820,8 +820,12 @@ test "e2e key sends key presses" {
     const sid = try h.spawn("cat -v");
     defer h.allocator.free(sid);
 
-    // Send Ctrl+A (harmless — doesn't kill process like Ctrl+C)
-    var key_resp = try h.client_inst.sendKeys(sid, &[_][]const u8{"Ctrl+A"});
+    // Send Ctrl+A (harmless — doesn't kill process like Ctrl+C), ":", and Enter
+    var key_resp = try h.client_inst.sendKeys(sid, &[_]protocol.KeyEventParams{
+        .{ .key = "a", .ctrlKey = true },
+        .{ .key = ":" },
+        .{ .key = "", .code = "Enter" },
+    });
     defer key_resp.deinit();
     try std.testing.expect(key_resp.value.success);
 
@@ -831,8 +835,66 @@ test "e2e key sends key presses" {
     defer ss_resp.deinit();
     const content = ss_resp.value.result.?.screenshot.content;
 
-    // cat -v renders Ctrl+A as ^A
+    // cat -v renders Ctrl+A as ^A and echoes ':'
     try std.testing.expect(std.mem.indexOf(u8, content, "^A") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, ":") != null);
+
+    var close_resp = try h.client_inst.closeSession(sid);
+    defer close_resp.deinit();
+}
+
+test "e2e key enter submits line" {
+    var h = try TestHarness.setup();
+    defer h.teardown();
+    try h.start();
+
+    const sid = try h.spawn("printf READY; read -r line; printf DONE; sleep 5");
+    defer h.allocator.free(sid);
+
+    var key_resp = try h.client_inst.sendKeys(sid, &[_]protocol.KeyEventParams{
+        .{ .key = "", .code = "Enter" },
+    });
+    defer key_resp.deinit();
+    try std.testing.expect(key_resp.value.success);
+
+    var wait_resp = try h.client_inst.wait(sid, "DONE", false, 2000, null);
+    defer wait_resp.deinit();
+    try std.testing.expect(wait_resp.value.result.?.wait.found);
+
+    var ss_resp = try h.client_inst.screenshot(sid, .text);
+    defer ss_resp.deinit();
+    const content = ss_resp.value.result.?.screenshot.content;
+    try std.testing.expect(std.mem.indexOf(u8, content, "READY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "DONE") != null);
+
+    var close_resp = try h.client_inst.closeSession(sid);
+    defer close_resp.deinit();
+}
+
+test "e2e key alt uses esc prefix when enabled" {
+    var h = try TestHarness.setup();
+    defer h.teardown();
+    try h.start();
+
+    const sid = try h.spawn("printf '\\033[?1036hALTREADY'; cat -v");
+    defer h.allocator.free(sid);
+
+    var ready_resp = try h.client_inst.wait(sid, "ALTREADY", false, 2000, null);
+    defer ready_resp.deinit();
+    try std.testing.expect(ready_resp.value.result.?.wait.found);
+
+    var key_resp = try h.client_inst.sendKeys(sid, &[_]protocol.KeyEventParams{
+        .{ .key = "x", .altKey = true },
+    });
+    defer key_resp.deinit();
+    try std.testing.expect(key_resp.value.success);
+
+    std.Thread.sleep(200 * std.time.ns_per_ms);
+
+    var ss_resp = try h.client_inst.screenshot(sid, .text);
+    defer ss_resp.deinit();
+    const content = ss_resp.value.result.?.screenshot.content;
+    try std.testing.expect(std.mem.indexOf(u8, content, "^[x") != null);
 
     var close_resp = try h.client_inst.closeSession(sid);
     defer close_resp.deinit();

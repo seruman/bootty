@@ -360,11 +360,6 @@ pub const Daemon = struct {
                     return null;
                 };
             }
-        } else {
-            list.append("-i") catch {
-                list.deinit();
-                return null;
-            };
         }
         return list;
     }

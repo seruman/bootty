@@ -563,6 +563,31 @@ test "e2e spawn wait shutdown" {
     defer close_resp.deinit();
 }
 
+test "e2e spawn shell shows prompt" {
+    var h = try TestHarness.setup();
+    defer h.teardown();
+    try h.start();
+
+    const env: []const []const u8 = &[_][]const u8{
+        "PS1=__BOOTTY_PROMPT__",
+    };
+    var spawn_resp = try h.client_inst.spawn("/bin/sh", null, null, null, null, null, env);
+    defer spawn_resp.deinit();
+    const sid = try h.allocator.dupe(u8, spawn_resp.value.result.?.session_created.session_id);
+    defer h.allocator.free(sid);
+
+    var send_resp = try h.client_inst.sendText(sid, "\n");
+    defer send_resp.deinit();
+    try std.testing.expect(send_resp.value.success);
+
+    var wait_resp = try h.client_inst.wait(sid, "__BOOTTY_PROMPT__", false, 2000, null);
+    defer wait_resp.deinit();
+    try std.testing.expect(wait_resp.value.result.?.wait.found);
+
+    var close_resp = try h.client_inst.closeSession(sid);
+    defer close_resp.deinit();
+}
+
 test "e2e click sends press and release" {
     var h = try TestHarness.setup();
     defer h.teardown();

@@ -163,7 +163,9 @@ bootty spawn --name runner bash
 # Edit file
 bootty key -s editor i
 bootty type -s editor "print('hello')"
-bootty key -s editor Escape : w q Enter
+bootty key -s editor Escape
+bootty type -s editor ":wq"
+bootty key -s editor Enter
 
 # Run it
 bootty type -s runner "python main.py"
@@ -182,11 +184,11 @@ bootty spawn --name worker bash
 
 bootty type -s worker "curl -s https://api.example.com > data.json"
 bootty key -s worker Enter
-bootty wait -s worker '\$'
+bootty wait -s worker --regex '[$#]'
 
 bootty type -s worker "jq '.items[]' data.json"
 bootty key -s worker Enter
-bootty wait -s worker '\$'
+bootty wait -s worker --regex '[$#]'
 
 bootty screenshot -s worker
 bootty kill worker

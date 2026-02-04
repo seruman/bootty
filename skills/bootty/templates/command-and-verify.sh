@@ -13,6 +13,8 @@ PATTERN="${2:?Usage: $0 <command> <expected_pattern>}"
 SESSION_NAME="cmd-verify"
 TIMEOUT="${3:-10000}"
 
+bootty kill "$SESSION_NAME" >/dev/null 2>&1 || true
+
 echo "Command: $COMMAND"
 echo "Expected: $PATTERN"
 
@@ -20,7 +22,7 @@ echo "Expected: $PATTERN"
 bootty spawn --name "$SESSION_NAME" bash
 
 # 2. Wait for shell prompt
-bootty wait -s "$SESSION_NAME" '\$' --timeout 5000
+bootty wait -s "$SESSION_NAME" --regex '[$#]' --timeout 5000
 
 # 3. Run the command
 bootty type -s "$SESSION_NAME" "$COMMAND"

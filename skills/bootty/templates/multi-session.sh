@@ -13,12 +13,16 @@ SESSION_SHELL="worker-shell"
 SESSION_MONITOR="system-monitor"
 SESSION_EDITOR="file-editor"
 
+bootty kill "$SESSION_SHELL" >/dev/null 2>&1 || true
+bootty kill "$SESSION_MONITOR" >/dev/null 2>&1 || true
+bootty kill "$SESSION_EDITOR" >/dev/null 2>&1 || true
+
 cleanup() {
 	echo ""
 	echo "Cleaning up sessions..."
-	bootty kill "$SESSION_SHELL" 2>/dev/null || true
-	bootty kill "$SESSION_MONITOR" 2>/dev/null || true
-	bootty kill "$SESSION_EDITOR" 2>/dev/null || true
+	bootty kill "$SESSION_SHELL" >/dev/null 2>&1 || true
+	bootty kill "$SESSION_MONITOR" >/dev/null 2>&1 || true
+	bootty kill "$SESSION_EDITOR" >/dev/null 2>&1 || true
 	echo "Done."
 }
 
@@ -31,17 +35,34 @@ echo "1. Starting sessions..."
 bootty spawn --name "$SESSION_SHELL" bash
 echo "   Started: $SESSION_SHELL (bash)"
 
+MONITOR_MODE="top"
 bootty spawn --name "$SESSION_MONITOR" top
-echo "   Started: $SESSION_MONITOR (top)"
+if ! bootty info -s "$SESSION_MONITOR" >/dev/null 2>&1; then
+	MONITOR_MODE="clock"
+	bootty spawn --name "$SESSION_MONITOR" bash -c "while true; do date; sleep 1; done"
+fi
+if [ "$MONITOR_MODE" = "top" ]; then
+	echo "   Started: $SESSION_MONITOR (top)"
+else
+	echo "   Started: $SESSION_MONITOR (clock loop)"
+fi
 
 TEMP_FILE="/tmp/bootty-demo-$$.txt"
 bootty spawn --name "$SESSION_EDITOR" vi "$TEMP_FILE"
 echo "   Started: $SESSION_EDITOR (vi)"
 
 # Wait for all to be ready
-bootty wait -s "$SESSION_SHELL" '\$' --timeout 5000 || true
-bootty wait -s "$SESSION_MONITOR" "load" --timeout 5000 ||
-	bootty wait -s "$SESSION_MONITOR" "CPU" --timeout 5000 || true
+bootty wait -s "$SESSION_SHELL" --regex '[$#]' --timeout 5000 || true
+if bootty info -s "$SESSION_MONITOR" >/dev/null 2>&1; then
+	if [ "$MONITOR_MODE" = "top" ]; then
+		bootty wait -s "$SESSION_MONITOR" "load" --timeout 5000 ||
+			bootty wait -s "$SESSION_MONITOR" "CPU" --timeout 5000 || true
+	else
+		bootty wait -s "$SESSION_MONITOR" ":" --timeout 5000 || true
+	fi
+else
+	echo "   Monitor session not available"
+fi
 bootty wait -s "$SESSION_EDITOR" "~" --timeout 5000 || true
 
 echo "   All sessions ready"
@@ -65,7 +86,11 @@ bootty screenshot -s "$SESSION_SHELL"
 # --- 4. Check monitor ---
 echo ""
 echo "4. Checking system monitor..."
-bootty screenshot -s "$SESSION_MONITOR"
+if bootty info -s "$SESSION_MONITOR" >/dev/null 2>&1; then
+	bootty screenshot -s "$SESSION_MONITOR"
+else
+	echo "   Monitor session not available"
+fi
 
 # --- 5. Write to editor ---
 echo ""
@@ -78,7 +103,8 @@ bootty type -s "$SESSION_EDITOR" "This file was created by bootty"
 bootty key -s "$SESSION_EDITOR" Escape
 
 # Save (but don't quit yet)
-bootty key -s "$SESSION_EDITOR" : w Enter
+bootty type -s "$SESSION_EDITOR" ":w"
+bootty key -s "$SESSION_EDITOR" Enter
 
 echo "   Content written to $TEMP_FILE"
 
@@ -94,12 +120,17 @@ bootty screenshot -s "$SESSION_SHELL"
 # --- 7. Close editor ---
 echo ""
 echo "7. Closing editor..."
-bootty key -s "$SESSION_EDITOR" : q Enter
+bootty type -s "$SESSION_EDITOR" ":q"
+bootty key -s "$SESSION_EDITOR" Enter
 
 # --- 8. Stop monitor ---
 echo ""
 echo "8. Stopping monitor..."
-bootty key -s "$SESSION_MONITOR" q
+if bootty info -s "$SESSION_MONITOR" >/dev/null 2>&1; then
+	bootty key -s "$SESSION_MONITOR" q
+else
+	echo "   Monitor session not available"
+fi
 
 # --- Summary ---
 echo ""
@@ -108,7 +139,7 @@ echo "Demonstrated:"
 echo "  - Starting multiple named sessions"
 echo "  - Interacting with each independently"
 echo "  - Running commands in a shell session"
-echo "  - Monitoring system with top"
+echo "  - Monitoring output in a second session"
 echo "  - Editing files with vi"
 echo "  - Verifying output across sessions"
 

@@ -6,7 +6,6 @@ description: >-
   run commands and verify output, edit files in vim/nano, navigate TUI menus,
   click terminal UI elements, or automate CLI workflows with interactive prompts.
 compatibility: Requires bootty in PATH. macOS and Linux.
-allowed-tools: Bash(bootty *)
 ---
 
 # Terminal Automation with bootty
@@ -19,7 +18,9 @@ bootty wait "file.txt"
 bootty screenshot
 bootty key i
 bootty type "Hello, World!"
-bootty key Escape : w q Enter
+bootty key Escape
+bootty type ":wq"
+bootty key Enter
 bootty kill editor
 ```
 

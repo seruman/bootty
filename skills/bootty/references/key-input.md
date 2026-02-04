@@ -120,8 +120,10 @@ No configuration needed. The correct escape sequences are generated based on wha
 bootty key i                     # Insert mode
 bootty type "text content"       # Type text (use type, not key)
 bootty key Escape                # Normal mode
-bootty key : w q Enter           # Save and quit (:wq + Enter)
-bootty key : q ! Enter           # Force quit (:q! + Enter)
+bootty type ":wq"                # Save and quit (:wq + Enter)
+bootty key Enter
+bootty type ":q!"                # Force quit (:q! + Enter)
+bootty key Enter
 bootty key d d                   # Delete line
 bootty key g g                   # Go to top
 bootty key Shift+G               # Go to bottom

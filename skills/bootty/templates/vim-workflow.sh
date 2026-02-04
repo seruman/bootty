@@ -13,6 +13,8 @@ SESSION_NAME="vim-editor"
 
 echo "Editing: $FILE_PATH"
 
+bootty kill "$SESSION_NAME" >/dev/null 2>&1 || true
+
 # 1. Spawn vim with the file
 bootty spawn --name "$SESSION_NAME" vim "$FILE_PATH"
 
@@ -36,7 +38,8 @@ fi
 
 # 4. Save and quit
 echo "Saving and quitting..."
-bootty key -s "$SESSION_NAME" : w q Enter
+bootty type -s "$SESSION_NAME" ":wq"
+bootty key -s "$SESSION_NAME" Enter
 
 # 5. Wait for vim to exit, then clean up
 sleep 0.5

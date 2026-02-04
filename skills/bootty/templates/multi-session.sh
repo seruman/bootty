@@ -55,8 +55,7 @@ echo "   Started: $SESSION_EDITOR (vi)"
 bootty wait -s "$SESSION_SHELL" --regex '[$#]' --timeout 5000 || true
 if bootty info -s "$SESSION_MONITOR" >/dev/null 2>&1; then
 	if [ "$MONITOR_MODE" = "top" ]; then
-		bootty wait -s "$SESSION_MONITOR" "load" --timeout 5000 ||
-			bootty wait -s "$SESSION_MONITOR" "CPU" --timeout 5000 || true
+		bootty wait -s "$SESSION_MONITOR" --regex "Load Avg|CPU" --timeout 5000 || true
 	else
 		bootty wait -s "$SESSION_MONITOR" ":" --timeout 5000 || true
 	fi

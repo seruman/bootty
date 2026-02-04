@@ -10,10 +10,24 @@ set -euo pipefail
 FILE_PATH="${1:?Usage: $0 <filepath> [content]}"
 CONTENT="${2:-}"
 SESSION_NAME="vim-editor"
+TEMP_DIR="$(mktemp -d)"
+
+cleanup() {
+	rm -rf "$TEMP_DIR"
+}
+
+trap cleanup EXIT
 
 echo "Editing: $FILE_PATH"
 
 bootty kill "$SESSION_NAME" >/dev/null 2>&1 || true
+
+if [ -n "$CONTENT" ]; then
+	if [ -f "$FILE_PATH" ]; then
+		cp "$FILE_PATH" "$TEMP_DIR/original"
+	fi
+	: >"$FILE_PATH"
+fi
 
 # 1. Spawn vim with the file
 bootty spawn --name "$SESSION_NAME" vim "$FILE_PATH"

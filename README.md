@@ -252,3 +252,10 @@ Protocol
 --------
 
 See `docs/protocol.md` for request/response schemas and streaming screenshots.
+
+Acknowledgements
+----------------
+
+- Ghostty: https://github.com/ghostty-org/ghostty
+- Prise: https://github.com/rockorager/prise
+- pilotty: https://github.com/msmps/pilotty

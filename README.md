@@ -8,11 +8,18 @@ Unix socket so other tools can drive TUI apps and capture screen output.
 > [!NOTE]
 > This project is almost entirely built with LLMs, used as a learning exercise. Use it with a hefty grain of salt.
 
+Build
+-----
+
+```
+zig build -Doptimize=ReleaseSafe install --prefix ~/.local
+# binary will be at ~/.local/bin/bootty
+```
+
 Quick start
 -----------
 
 ```
-zig build
 bootty spawn --name editor
 bootty type "vim file.txt"
 bootty key Enter

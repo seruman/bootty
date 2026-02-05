@@ -189,6 +189,7 @@ fn handleSpawn(allocator: Allocator, client: *Client, args: []const []const u8) 
     defer if (cmd_args) |ca| allocator.free(ca);
     var env_list = std.array_list.Managed([]const u8).init(allocator);
     defer env_list.deinit();
+    var record_path: ?[]const u8 = null;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -214,6 +215,10 @@ fn handleSpawn(allocator: Allocator, client: *Client, args: []const []const u8) 
             i += 1;
             if (i >= args.len) return error.MissingArgument;
             try env_list.append(args[i]);
+        } else if (std.mem.eql(u8, arg, "--record")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            record_path = args[i];
         } else if (!std.mem.startsWith(u8, arg, "-")) {
             // First non-flag is shell, rest are args
             shell = arg;
@@ -225,7 +230,7 @@ fn handleSpawn(allocator: Allocator, client: *Client, args: []const []const u8) 
     }
 
     const env: ?[]const []const u8 = if (env_list.items.len > 0) env_list.items else null;
-    return client.spawn(shell, cmd_args, name, cols, rows, cwd, env);
+    return client.spawn(shell, cmd_args, name, cols, rows, cwd, env, record_path);
 }
 
 fn handleType(allocator: Allocator, client: *Client, args: []const []const u8) !ParsedResponse {
@@ -825,6 +830,7 @@ const usage_header =
     \\    --rows, -r <rows>      Terminal height (default: 24)
     \\    --cwd, -d <path>       Working directory
     \\    --env <KEY=VALUE>      Set environment variable (repeatable)
+    \\    --record <path>        Record session to asciicast v2 file
     \\
     \\  type <text>              Send text to terminal
     \\    --session, -s <id>     Target session (default: first session)
@@ -926,12 +932,14 @@ const help_spawn =
     \\  --rows, -r <rows>    Terminal height (default: 24)
     \\  --cwd, -d <path>     Working directory
     \\  --env <KEY=VALUE>    Set environment variable (repeatable)
+    \\  --record <path>      Record session to asciicast v2 file (.cast)
     \\
     \\Examples:
     \\  bootty spawn
     \\  bootty spawn bash
     \\  bootty spawn --name editor vim file.txt
     \\  bootty spawn --cols 120 --rows 40 --env TERM=xterm
+    \\  bootty spawn --record /tmp/session.cast bash
     \\
 ;
 
@@ -1129,6 +1137,7 @@ test {
     _ = @import("input.zig");
     _ = @import("protocol.zig");
     _ = @import("pty.zig");
+    _ = @import("recorder.zig");
     _ = @import("session.zig");
     _ = @import("terminal.zig");
     _ = @import("vt_handler.zig");

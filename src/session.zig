@@ -7,6 +7,7 @@ const Terminal = @import("terminal.zig").Terminal;
 const Pty = @import("pty.zig").Pty;
 const protocol = @import("protocol.zig");
 const vt_handler = @import("vt_handler.zig");
+const Recorder = @import("recorder.zig").Recorder;
 
 pub const Session = struct {
     id: SessionId,
@@ -17,6 +18,7 @@ pub const Session = struct {
     pty: Pty,
     allocator: Allocator,
     exit_code: ?u8 = null,
+    recorder: ?Recorder = null,
 
     // Background reader thread state
     read_thread: ?std.Thread = null,
@@ -54,6 +56,10 @@ pub const Session = struct {
         self.running.store(false, .seq_cst);
         if (self.read_thread) |thread| {
             thread.join();
+        }
+
+        if (self.recorder) |*rec| {
+            rec.close();
         }
 
         if (self.vt_stream) |*s| s.deinit();
@@ -129,6 +135,10 @@ pub const Session = struct {
                 std.log.info("readThread exiting: read returned 0 (EOF)", .{});
                 self.running.store(false, .seq_cst);
                 break;
+            }
+
+            if (self.recorder) |*rec| {
+                rec.writeOutput(buffer[0..n]);
             }
 
             std.log.info("PTY read {} bytes", .{n});
@@ -271,6 +281,7 @@ pub const SessionManager = struct {
         rows: u16,
         cwd: ?[]const u8,
         env: ?[]const []const u8,
+        record_path: ?[]const u8,
     ) !SessionId {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -286,7 +297,7 @@ pub const SessionManager = struct {
             if (self.names.contains(n)) return error.DuplicateName;
         }
 
-        const session = try self.initSession(command, name, cols, rows, cwd, env);
+        const session = try self.initSession(command, name, cols, rows, cwd, env, record_path);
         errdefer self.allocator.destroy(session);
 
         const id = session.id;
@@ -308,6 +319,7 @@ pub const SessionManager = struct {
         rows: u16,
         cwd: ?[]const u8,
         env: ?[]const []const u8,
+        record_path: ?[]const u8,
     ) !*Session {
         var pty = try Pty.open(rows, cols);
         errdefer pty.close();
@@ -326,6 +338,16 @@ pub const SessionManager = struct {
         const session_command = try std.mem.join(self.allocator, " ", command);
         errdefer self.allocator.free(session_command);
 
+        var recorder: ?Recorder = null;
+        if (record_path) |rp| {
+            const shell = if (command.len > 0) command[0] else null;
+            recorder = Recorder.init(rp, cols, rows, shell) catch |err| {
+                std.log.err("Failed to open recording file '{s}': {}", .{ rp, err });
+                return err;
+            };
+        }
+        errdefer if (recorder) |*rec| rec.close();
+
         session.* = .{
             .id = SessionId.generate(),
             .name = session_name,
@@ -334,6 +356,7 @@ pub const SessionManager = struct {
             .terminal = terminal,
             .pty = pty,
             .allocator = self.allocator,
+            .recorder = recorder,
         };
         return session;
     }

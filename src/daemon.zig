@@ -333,6 +333,7 @@ pub const Daemon = struct {
             rows,
             params.cwd,
             params.env,
+            params.record_path,
         ) catch |err| {
             const msg = switch (err) {
                 error.TooManySessions => "Too many sessions",

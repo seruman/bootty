@@ -33,6 +33,7 @@ pub const SpawnParams = struct {
     cwd: ?[]const u8 = null,
     name: ?[]const u8 = null,
     env: ?[]const []const u8 = null,
+    record_path: ?[]const u8 = null,
 };
 
 pub const KeyEventParams = struct {

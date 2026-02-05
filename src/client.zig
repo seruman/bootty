@@ -305,6 +305,7 @@ pub const Client = struct {
         rows: ?u16,
         cwd: ?[]const u8,
         env: ?[]const []const u8,
+        record_path: ?[]const u8,
     ) !ParsedResponse {
         return self.request(.{
             .spawn = .{
@@ -315,6 +316,7 @@ pub const Client = struct {
                 .rows = rows,
                 .cwd = cwd,
                 .env = env,
+                .record_path = record_path,
             },
         });
     }
@@ -540,6 +542,7 @@ const TestHarness = struct {
             null,
             null,
             null,
+            null,
         );
         defer resp.deinit();
         const sid = resp.value.result.?.session_created.session_id;
@@ -571,7 +574,7 @@ test "e2e spawn shell shows prompt" {
     const env: []const []const u8 = &[_][]const u8{
         "PS1=__BOOTTY_PROMPT__",
     };
-    var spawn_resp = try h.client_inst.spawn("/bin/sh", null, null, null, null, null, env);
+    var spawn_resp = try h.client_inst.spawn("/bin/sh", null, null, null, null, null, env, null);
     defer spawn_resp.deinit();
     const sid = try h.allocator.dupe(u8, spawn_resp.value.result.?.session_created.session_id);
     defer h.allocator.free(sid);
@@ -780,7 +783,7 @@ test "e2e named sessions resolve by name" {
     try std.testing.expectEqualStrings("editor", info_resp.value.result.?.session_detail.name.?);
 
     // Duplicate name should fail
-    var dup_resp = try h.client_inst.spawn("/bin/sh", &[_][]const u8{ "-c", "sleep 1" }, "editor", null, null, null, null);
+    var dup_resp = try h.client_inst.spawn("/bin/sh", &[_][]const u8{ "-c", "sleep 1" }, "editor", null, null, null, null, null);
     defer dup_resp.deinit();
     try std.testing.expect(!dup_resp.value.success);
 
@@ -1055,4 +1058,66 @@ test "e2e kill closes session" {
     var info_resp = try h.client_inst.sessionInfo("victim");
     defer info_resp.deinit();
     try std.testing.expect(!info_resp.value.success);
+}
+
+test "e2e record produces valid asciicast v2 file" {
+    var h = try TestHarness.setup();
+    defer h.teardown();
+    try h.start();
+
+    const record_path = try std.fmt.allocPrint(
+        h.allocator,
+        ".zig-cache/tmp/{s}/recording.cast",
+        .{h.tmp.sub_path},
+    );
+    defer h.allocator.free(record_path);
+
+    var spawn_resp = try h.client_inst.spawn(
+        "/bin/sh",
+        &[_][]const u8{ "-c", "printf 'CASTTEST'; sleep 10" },
+        null,
+        null,
+        null,
+        null,
+        null,
+        record_path,
+    );
+    defer spawn_resp.deinit();
+    try std.testing.expect(spawn_resp.value.success);
+    const sid = try h.allocator.dupe(u8, spawn_resp.value.result.?.session_created.session_id);
+    defer h.allocator.free(sid);
+
+    var wait_resp = try h.client_inst.wait(sid, "CASTTEST", false, 2000, null);
+    defer wait_resp.deinit();
+    try std.testing.expect(wait_resp.value.result.?.wait.found);
+
+    var close_resp = try h.client_inst.closeSession(sid);
+    defer close_resp.deinit();
+    try std.testing.expect(close_resp.value.success);
+
+    std.Thread.sleep(300 * std.time.ns_per_ms);
+
+    const content = try std.fs.cwd().readFileAlloc(h.allocator, record_path, 1024 * 1024);
+    defer h.allocator.free(content);
+
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    const header = lines.next().?;
+    try std.testing.expect(std.mem.startsWith(u8, header, "{\"version\": 2,"));
+    try std.testing.expect(std.mem.indexOf(u8, header, "\"width\": 80") != null);
+    try std.testing.expect(std.mem.indexOf(u8, header, "\"height\": 24") != null);
+    try std.testing.expect(std.mem.indexOf(u8, header, "\"SHELL\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, header, "\"TERM\":") != null);
+
+    var found_output = false;
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "[") and
+            std.mem.indexOf(u8, line, "\"o\"") != null and
+            std.mem.indexOf(u8, line, "CASTTEST") != null)
+        {
+            found_output = true;
+            break;
+        }
+    }
+    try std.testing.expect(found_output);
 }

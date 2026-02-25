@@ -11,6 +11,8 @@ const protocol = @import("protocol.zig");
 const screen_export = @import("export.zig");
 const input = @import("input.zig");
 const mvzr = @import("mvzr");
+const xev = @import("xev");
+const XevStream = xev.Stream(xev);
 const log = std.log.scoped(.daemon);
 
 pub const Daemon = struct {
@@ -20,14 +22,80 @@ pub const Daemon = struct {
     pid_path: []const u8,
     server_fd: ?posix.socket_t = null,
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    clients: std.AutoHashMap(posix.socket_t, *ClientConn),
     last_activity: i64 = 0,
 
     const idle_timeout_secs = 300; // 5 minutes
     const max_request_size = 64 * 1024; // 64 KB
     const client_read_timeout_ms = 5000;
+    const client_write_timeout_ms = 5000;
     const max_response_bytes = 512 * 1024; // 512 KB
     const screenshot_chunk_bytes = 64 * 1024;
     const resize_coalesce_ms = 25;
+    const loop_tick_ms = 10;
+    const max_inflight_clients = 128;
+    const wait_max_timeout_ms: u64 = 300_000;
+
+    const ClientPhase = enum {
+        reading,
+        waiting,
+        writing,
+        closing,
+    };
+
+    const PendingWait = struct {
+        id: []u8,
+        session: ?[]u8,
+        pattern: []u8,
+        regex: bool,
+        timeout_ms: u64,
+        row: ?u16,
+        start_time: i64,
+        compiled: ?mvzr.Regex,
+
+        fn deinit(self: *PendingWait, allocator: Allocator) void {
+            allocator.free(self.id);
+            if (self.session) |session| allocator.free(session);
+            allocator.free(self.pattern);
+        }
+    };
+
+    const ClientConn = struct {
+        daemon: *Daemon,
+        fd: posix.socket_t,
+        stream: XevStream,
+        read_completion: xev.Completion = .{},
+        phase: ClientPhase = .reading,
+        read_buf: [max_request_size]u8 = undefined,
+        read_len: usize = 0,
+        read_deadline: i64,
+        write_buf: std.array_list.Managed(u8),
+        write_pos: usize = 0,
+        write_deadline: i64 = 0,
+        pending_wait: ?PendingWait = null,
+
+        fn init(daemon: *Daemon, fd: posix.socket_t) ClientConn {
+            return .{
+                .daemon = daemon,
+                .fd = fd,
+                .stream = XevStream.initFd(fd),
+                .read_deadline = std.time.milliTimestamp() + client_read_timeout_ms,
+                .write_buf = std.array_list.Managed(u8).init(daemon.allocator),
+            };
+        }
+
+        fn deinit(self: *ClientConn) void {
+            if (self.pending_wait) |*wait| wait.deinit(self.daemon.allocator);
+            self.write_buf.deinit();
+            self.stream.deinit();
+            posix.close(self.fd);
+        }
+    };
+
+    const AcceptContext = struct {
+        daemon: *Daemon,
+        loop: *xev.Loop,
+    };
 
     pub fn init(allocator: Allocator) !Daemon {
         const socket_path = try getSocketPath(allocator);
@@ -39,30 +107,30 @@ pub const Daemon = struct {
             .sessions = SessionManager.init(allocator),
             .socket_path = socket_path,
             .pid_path = pid_path,
+            .clients = std.AutoHashMap(posix.socket_t, *ClientConn).init(allocator),
             .last_activity = std.time.timestamp(),
         };
     }
 
     pub fn deinit(self: *Daemon) void {
         self.stop();
+        self.closeAllClients();
+        self.clients.deinit();
         self.sessions.deinit();
         self.allocator.free(self.socket_path);
         self.allocator.free(self.pid_path);
     }
 
-    /// Start the daemon server
+    /// Start the daemon server.
     pub fn start(self: *Daemon) !void {
-        // Remove stale socket if exists
         std.fs.cwd().deleteFile(self.socket_path) catch |err| {
             if (err != error.FileNotFound)
                 log.warn("Failed to remove stale socket: {}", .{err});
         };
 
-        // Create socket
         const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
         errdefer posix.close(fd);
 
-        // Bind to socket path
         var addr: posix.sockaddr.un = .{ .path = undefined };
         if (self.socket_path.len >= addr.path.len) return error.SocketPathTooLong;
         @memcpy(addr.path[0..self.socket_path.len], self.socket_path);
@@ -73,88 +141,408 @@ pub const Daemon = struct {
 
         self.server_fd = fd;
         self.running.store(true, .seq_cst);
-
-        // Write PID file
         try self.writePidFile();
 
         std.log.info("Daemon listening on {s}", .{self.socket_path});
     }
 
-    /// Main server loop
+    /// Main server loop.
+    /// Uses libxev for listener readiness and non-blocking client I/O.
     pub fn run(self: *Daemon) !void {
         const fd = self.server_fd orelse return error.NotStarted;
+        try self.setSocketNonBlocking(fd, true);
 
-        // Set non-blocking for timeout handling
-        const flags = try posix.fcntl(fd, posix.F.GETFL, 0);
-        const nonblock: u32 = @bitCast(posix.O{ .NONBLOCK = true });
-        _ = try posix.fcntl(fd, posix.F.SETFL, flags | @as(usize, nonblock));
+        var loop = try xev.Loop.init(.{});
+        defer loop.deinit();
 
-        while (self.running.load(.seq_cst)) {
-            // Check idle timeout
-            if (self.sessions.count() == 0) {
-                const now = std.time.timestamp();
-                if (now - self.last_activity > idle_timeout_secs) {
-                    std.log.info("Idle timeout, shutting down", .{});
-                    break;
-                }
+        const listener = XevStream.initFd(fd);
+        var accept_completion: xev.Completion = .{};
+        var accept_ctx: AcceptContext = .{ .daemon = self, .loop = &loop };
+        listener.poll(&loop, &accept_completion, .read, AcceptContext, &accept_ctx, onListenerReady);
+
+        while (self.running.load(.seq_cst) or self.clients.count() > 0) {
+            self.maintenanceTick();
+            self.drivePendingWaits();
+            self.driveClientWrites();
+            self.handleReadTimeouts();
+            self.cleanupClosedClients();
+            try loop.run(.no_wait);
+            std.Thread.sleep(loop_tick_ms * std.time.ns_per_ms);
+        }
+
+        self.closeAllClients();
+    }
+
+    fn onListenerReady(
+        ctx: ?*AcceptContext,
+        _: *xev.Loop,
+        _: *xev.Completion,
+        _: XevStream,
+        result: xev.PollError!xev.PollEvent,
+    ) xev.CallbackAction {
+        const accept_ctx = ctx orelse return .rearm;
+        if (!accept_ctx.daemon.running.load(.seq_cst)) return .disarm;
+
+        _ = result catch |err| {
+            log.err("Listener poll error: {}", .{err});
+            return .rearm;
+        };
+
+        accept_ctx.daemon.acceptPendingClients(accept_ctx.loop);
+        return .rearm;
+    }
+
+    fn maintenanceTick(self: *Daemon) void {
+        if (self.sessions.count() == 0) {
+            const now = std.time.timestamp();
+            if (now - self.last_activity > idle_timeout_secs) {
+                std.log.info("Idle timeout, shutting down", .{});
+                self.running.store(false, .seq_cst);
+                return;
             }
+        }
 
-            // Clean up dead sessions (log when sessions are cleaned)
-            const count_before = self.sessions.count();
-            self.sessions.cleanupDead();
-            const count_after = self.sessions.count();
-            if (count_before != count_after) {
-                std.log.info("Cleaned up {} dead sessions", .{count_before - count_after});
-            }
-
-            // Accept connection (non-blocking)
-            var client_addr: posix.sockaddr.un = undefined;
-            var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.un);
-
-            const client_fd = posix.accept(fd, @ptrCast(&client_addr), &addr_len, 0) catch |err| {
-                if (err == error.WouldBlock) {
-                    // No pending connections, sleep briefly
-                    std.Thread.sleep(10 * std.time.ns_per_ms);
-                    continue;
-                }
-                return err;
-            };
-
-            self.last_activity = std.time.timestamp();
-
-            // Make client socket blocking for simpler handling
-            const client_flags = posix.fcntl(client_fd, posix.F.GETFL, 0) catch {
-                posix.close(client_fd);
-                continue;
-            };
-            var client_fl_o: posix.O = @bitCast(@as(u32, @intCast(client_flags)));
-            client_fl_o.NONBLOCK = false;
-            _ = posix.fcntl(client_fd, posix.F.SETFL, @as(u32, @bitCast(client_fl_o))) catch {
-                posix.close(client_fd);
-                continue;
-            };
-
-            self.handleClient(client_fd) catch |err| {
-                std.log.err("Client error: {}", .{err});
-            };
-            posix.close(client_fd);
+        const count_before = self.sessions.count();
+        self.sessions.cleanupDead();
+        const count_after = self.sessions.count();
+        if (count_before != count_after) {
+            std.log.info("Cleaned up {} dead sessions", .{count_before - count_after});
         }
     }
 
-    /// Handle a single client connection.
-    fn handleClient(self: *Daemon, fd: posix.socket_t) !void {
-        var buf: [max_request_size]u8 = undefined;
-        const line = try self.readClientLine(fd, &buf);
-        if (line.len == 0) return;
+    fn acceptPendingClients(self: *Daemon, loop: *xev.Loop) void {
+        const fd = self.server_fd orelse return;
 
-        var response = self.handleRequest(line);
+        while (true) {
+            var client_addr: posix.sockaddr.un = undefined;
+            var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.un);
+            const client_fd = posix.accept(fd, @ptrCast(&client_addr), &addr_len, 0) catch |err| {
+                if (err != error.WouldBlock) log.err("Accept failed: {}", .{err});
+                break;
+            };
+
+            self.last_activity = std.time.timestamp();
+            self.addClient(loop, client_fd);
+        }
+    }
+
+    fn addClient(self: *Daemon, loop: *xev.Loop, client_fd: posix.socket_t) void {
+        if (self.clients.count() >= max_inflight_clients) {
+            posix.close(client_fd);
+            return;
+        }
+
+        self.setSocketNonBlocking(client_fd, true) catch {
+            posix.close(client_fd);
+            return;
+        };
+
+        const client = self.allocator.create(ClientConn) catch {
+            posix.close(client_fd);
+            return;
+        };
+        client.* = ClientConn.init(self, client_fd);
+
+        self.clients.put(client_fd, client) catch {
+            client.deinit();
+            self.allocator.destroy(client);
+            return;
+        };
+
+        self.armClientRead(loop, client);
+    }
+
+    fn armClientRead(self: *Daemon, loop: *xev.Loop, client: *ClientConn) void {
+        _ = self;
+        client.stream.poll(loop, &client.read_completion, .read, ClientConn, client, onClientReadable);
+    }
+
+    fn onClientReadable(
+        client_opt: ?*ClientConn,
+        loop: *xev.Loop,
+        _: *xev.Completion,
+        _: XevStream,
+        result: xev.PollError!xev.PollEvent,
+    ) xev.CallbackAction {
+        const client = client_opt orelse return .disarm;
+        const self = client.daemon;
+
+        _ = result catch {
+            self.markClientClosing(client);
+            return .disarm;
+        };
+
+        const keep_reading = self.handleClientReadable(loop, client) catch {
+            self.markClientClosing(client);
+            return .disarm;
+        };
+        return if (keep_reading) .rearm else .disarm;
+    }
+
+    fn handleClientReadable(self: *Daemon, loop: *xev.Loop, client: *ClientConn) !bool {
+        _ = loop;
+        if (client.phase != .reading) return false;
+
+        while (true) {
+            if (std.mem.indexOfScalar(u8, client.read_buf[0..client.read_len], '\n')) |line_end| {
+                try self.processClientRequest(client, client.read_buf[0..line_end]);
+                return false;
+            }
+
+            if (client.read_len == client.read_buf.len) {
+                try self.queueErrorForClient(client, "unknown", .invalid_input, "Request too large");
+                self.beginClientWrite(client);
+                return false;
+            }
+
+            const n = posix.read(client.fd, client.read_buf[client.read_len..]) catch |err| {
+                if (err == error.WouldBlock) return true;
+                return err;
+            };
+            if (n == 0) {
+                self.markClientClosing(client);
+                return false;
+            }
+
+            client.read_len += n;
+            client.read_deadline = std.time.milliTimestamp() + client_read_timeout_ms;
+        }
+    }
+
+    fn processClientRequest(self: *Daemon, client: *ClientConn, line: []const u8) !void {
+        const parsed = std.json.parseFromSlice(protocol.Request, self.allocator, line, .{
+            .ignore_unknown_fields = true,
+        }) catch {
+            try self.queueErrorForClient(client, "unknown", .invalid_input, "Invalid JSON request");
+            self.beginClientWrite(client);
+            return;
+        };
+        defer parsed.deinit();
+
+        const request = parsed.value;
+        if (request.command == .wait) {
+            try self.beginWait(client, request.id, request.command.wait);
+            return;
+        }
+
+        var response = switch (request.command) {
+            .spawn => |params| self.handleSpawn(request.id, params),
+            .send => |params| self.handleSend(request.id, params),
+            .screenshot => |params| self.handleScreenshot(request.id, params),
+            .resize => |params| self.handleResize(request.id, params),
+            .scroll => |params| self.handleScroll(request.id, params),
+            .kill => |params| self.handleClose(request.id, params),
+            .info => |params| self.handleInfo(request.id, params),
+            .signal => |params| self.handleSignal(request.id, params),
+            .list => self.handleList(request.id),
+            .shutdown => self.handleShutdown(request.id),
+            .wait => unreachable,
+        };
         defer self.freeResponse(&response);
 
+        try self.queueResponseForClient(client, response);
+        self.beginClientWrite(client);
+    }
+
+    fn setSocketNonBlocking(self: *Daemon, fd: posix.socket_t, non_blocking: bool) !void {
+        _ = self;
+        const flags = try posix.fcntl(fd, posix.F.GETFL, 0);
+        var fl_o: posix.O = @bitCast(@as(u32, @intCast(flags)));
+        fl_o.NONBLOCK = non_blocking;
+        _ = try posix.fcntl(fd, posix.F.SETFL, @as(u32, @bitCast(fl_o)));
+    }
+
+    fn beginClientWrite(self: *Daemon, client: *ClientConn) void {
+        _ = self;
+        client.phase = .writing;
+        client.write_pos = 0;
+        client.write_deadline = std.time.milliTimestamp() + client_write_timeout_ms;
+    }
+
+    fn beginWait(self: *Daemon, client: *ClientConn, id: []const u8, params: protocol.WaitParams) !void {
+        const compiled: ?mvzr.Regex = if (params.regex)
+            mvzr.Regex.compile(params.pattern) orelse {
+                try self.queueErrorForClient(client, id, .invalid_input, "Invalid regex pattern");
+                self.beginClientWrite(client);
+                return;
+            }
+        else
+            null;
+
+        const pending: PendingWait = .{
+            .id = try self.allocator.dupe(u8, id),
+            .session = if (params.session) |session| try self.allocator.dupe(u8, session) else null,
+            .pattern = try self.allocator.dupe(u8, params.pattern),
+            .regex = params.regex,
+            .timeout_ms = @min(params.timeout_ms orelse 30_000, wait_max_timeout_ms),
+            .row = params.row,
+            .start_time = std.time.milliTimestamp(),
+            .compiled = compiled,
+        };
+
+        if (client.pending_wait) |*wait| wait.deinit(self.allocator);
+        client.pending_wait = pending;
+        client.phase = .waiting;
+    }
+
+    fn drivePendingWaits(self: *Daemon) void {
+        var it = self.clients.valueIterator();
+        while (it.next()) |client_ptr| {
+            const client = client_ptr.*;
+            if (client.phase != .waiting or client.pending_wait == null) continue;
+            self.driveSingleWait(client);
+        }
+    }
+
+    fn driveSingleWait(self: *Daemon, client: *ClientConn) void {
+        const wait = &(client.pending_wait orelse return);
+        const elapsed_ms: u64 = @intCast(std.time.milliTimestamp() - wait.start_time);
+
+        var guard = self.sessions.resolve(wait.session) catch {
+            self.queueErrorForClient(client, wait.id, .session_not_found, "Session not found") catch {
+                self.markClientClosing(client);
+                return;
+            };
+            self.finishWaitWithWrite(client);
+            return;
+        };
+        defer guard.deinit();
+
+        guard.session.terminal_mutex.lock();
+        const full_text = guard.session.terminal.plainText() catch {
+            guard.session.terminal_mutex.unlock();
+            self.queueErrorForClient(client, wait.id, .internal, "Failed to get terminal text") catch {
+                self.markClientClosing(client);
+                return;
+            };
+            self.finishWaitWithWrite(client);
+            return;
+        };
+        guard.session.terminal_mutex.unlock();
+        defer self.allocator.free(full_text);
+
+        const text = if (wait.row) |row| extractRow(full_text, row) else full_text;
+        const params: protocol.WaitParams = .{
+            .session = wait.session,
+            .pattern = wait.pattern,
+            .regex = wait.regex,
+            .timeout_ms = wait.timeout_ms,
+            .row = wait.row,
+        };
+
+        const match_result = self.matchWait(params, text, if (wait.compiled) |*r| r else null) catch {
+            self.queueErrorForClient(client, wait.id, .internal, "Failed to match pattern") catch {
+                self.markClientClosing(client);
+                return;
+            };
+            self.finishWaitWithWrite(client);
+            return;
+        };
+
+        if (match_result.found) {
+            var response: protocol.Response = .{
+                .id = wait.id,
+                .success = true,
+                .result = .{ .wait = .{
+                    .found = true,
+                    .matched_text = match_result.text,
+                    .elapsed_ms = elapsed_ms,
+                } },
+            };
+            defer protocol.freeResponse(self.allocator, &response);
+
+            self.queueResponseForClient(client, response) catch {
+                self.markClientClosing(client);
+                return;
+            };
+            self.finishWaitWithWrite(client);
+            return;
+        }
+
+        if (elapsed_ms < wait.timeout_ms) return;
+
+        const timeout_response: protocol.Response = .{
+            .id = wait.id,
+            .success = true,
+            .result = .{ .wait = .{
+                .found = false,
+                .elapsed_ms = elapsed_ms,
+            } },
+        };
+        self.queueResponseForClient(client, timeout_response) catch {
+            self.markClientClosing(client);
+            return;
+        };
+        self.finishWaitWithWrite(client);
+    }
+
+    fn finishWaitWithWrite(self: *Daemon, client: *ClientConn) void {
+        if (client.pending_wait) |*wait| wait.deinit(self.allocator);
+        client.pending_wait = null;
+        self.beginClientWrite(client);
+    }
+
+    fn driveClientWrites(self: *Daemon) void {
+        var it = self.clients.valueIterator();
+        while (it.next()) |client_ptr| {
+            const client = client_ptr.*;
+            if (client.phase != .writing) continue;
+            self.driveSingleClientWrite(client);
+        }
+    }
+
+    fn driveSingleClientWrite(self: *Daemon, client: *ClientConn) void {
+        const now = std.time.milliTimestamp();
+        if (now >= client.write_deadline) {
+            self.markClientClosing(client);
+            return;
+        }
+
+        while (client.write_pos < client.write_buf.items.len) {
+            const n = posix.write(client.fd, client.write_buf.items[client.write_pos..]) catch |err| {
+                if (err == error.WouldBlock) return;
+                if (err == error.BrokenPipe or err == error.ConnectionResetByPeer) {
+                    self.markClientClosing(client);
+                    return;
+                }
+                self.markClientClosing(client);
+                return;
+            };
+            if (n == 0) {
+                self.markClientClosing(client);
+                return;
+            }
+
+            client.write_pos += n;
+            client.write_deadline = std.time.milliTimestamp() + client_write_timeout_ms;
+        }
+
+        self.markClientClosing(client);
+    }
+
+    fn handleReadTimeouts(self: *Daemon) void {
+        const now = std.time.milliTimestamp();
+        var it = self.clients.valueIterator();
+
+        while (it.next()) |client_ptr| {
+            const client = client_ptr.*;
+            if (client.phase != .reading) continue;
+            if (now < client.read_deadline) continue;
+
+            self.queueErrorForClient(client, "unknown", .timeout, "Request timeout") catch {
+                self.markClientClosing(client);
+                continue;
+            };
+            self.beginClientWrite(client);
+        }
+    }
+
+    fn queueResponseForClient(self: *Daemon, client: *ClientConn, response: protocol.Response) !void {
         if (response.result) |result| {
             switch (result) {
                 .screenshot => |screenshot| {
                     if (screenshot.content.len > max_response_bytes) {
-                        try self.sendScreenshotStream(fd, response.id, screenshot);
+                        try self.queueScreenshotStreamForClient(client, response.id, screenshot);
                         return;
                     }
                 },
@@ -162,62 +550,20 @@ pub const Daemon = struct {
             }
         }
 
-        try self.sendResponse(fd, response);
+        try self.queueSerializedResponse(client, response);
     }
 
-    /// Read a single JSON request line from the client into the provided buffer.
-    fn readClientLine(self: *Daemon, fd: posix.socket_t, buf: *[max_request_size]u8) ![]const u8 {
-        var total: usize = 0;
-        const deadline = std.time.milliTimestamp() + client_read_timeout_ms;
-        var poll_fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+    fn queueSerializedResponse(self: *Daemon, client: *ClientConn, response: protocol.Response) !void {
+        const json = try protocol.serialize(self.allocator, response);
+        defer self.allocator.free(json);
 
-        while (total < buf.len) {
-            const now = std.time.milliTimestamp();
-            if (now >= deadline) {
-                try self.sendErrorResponse(fd, "unknown", .timeout, "Request timeout");
-                return error.ClientTimeout;
-            }
-            const remaining_ms: i32 = @intCast(@max(@as(i64, 1), deadline - now));
-            const ready = try posix.poll(poll_fds[0..], remaining_ms);
-            if (ready == 0) continue;
-            const n = try posix.read(fd, buf[total..]);
-            if (n == 0) break;
-            total += n;
-            if (std.mem.indexOfScalar(u8, buf[0..total], '\n')) |_| break;
-        }
-
-        if (total == 0) return "";
-
-        if (std.mem.indexOfScalar(u8, buf[0..total], '\n') == null and total == buf.len) {
-            try self.sendErrorResponse(fd, "unknown", .invalid_input, "Request too large");
-            return error.RequestTooLarge;
-        }
-
-        const line_end = std.mem.indexOfScalar(u8, buf[0..total], '\n') orelse total;
-        return buf[0..line_end];
+        try client.write_buf.appendSlice(json);
+        try client.write_buf.append('\n');
     }
 
-    fn sendResponse(self: *Daemon, fd: posix.socket_t, response: protocol.Response) !void {
-        const response_json = protocol.serialize(self.allocator, response) catch |err| {
-            std.log.err("Failed to serialize response: {}", .{err});
-            return err;
-        };
-        defer self.allocator.free(response_json);
-
-        try writeAll(fd, response_json);
-        try writeAll(fd, "\n");
-    }
-
-    fn writeAll(fd: posix.socket_t, data: []const u8) !void {
-        var written: usize = 0;
-        while (written < data.len) {
-            written += try posix.write(fd, data[written..]);
-        }
-    }
-
-    fn sendErrorResponse(
+    fn queueErrorForClient(
         self: *Daemon,
-        fd: posix.socket_t,
+        client: *ClientConn,
         id: []const u8,
         code: protocol.ErrorCode,
         message: []const u8,
@@ -227,55 +573,87 @@ pub const Daemon = struct {
             .success = false,
             .@"error" = .{ .code = code, .message = message },
         };
-        try self.sendResponse(fd, response);
+        try self.queueSerializedResponse(client, response);
     }
 
-    fn sendScreenshotStream(self: *Daemon, fd: posix.socket_t, id: []const u8, screenshot: protocol.Screenshot) !void {
+    fn queueScreenshotStreamForClient(
+        self: *Daemon,
+        client: *ClientConn,
+        id: []const u8,
+        screenshot: protocol.Screenshot,
+    ) !void {
         const begin: protocol.Response = .{
             .id = id,
             .success = true,
-            .result = .{
-                .screenshot_begin = .{
-                    .format = screenshot.format,
-                    .cols = screenshot.cols,
-                    .rows = screenshot.rows,
-                    .cursor = screenshot.cursor,
-                    .total_bytes = @intCast(screenshot.content.len),
-                },
-            },
+            .result = .{ .screenshot_begin = .{
+                .format = screenshot.format,
+                .cols = screenshot.cols,
+                .rows = screenshot.rows,
+                .cursor = screenshot.cursor,
+                .total_bytes = @intCast(screenshot.content.len),
+            } },
         };
-        try self.sendResponse(fd, begin);
+        try self.queueSerializedResponse(client, begin);
 
-        var index: u32 = 0;
+        var chunk_index: u32 = 0;
         var offset: usize = 0;
         while (offset < screenshot.content.len) {
             const next = @min(offset + screenshot_chunk_bytes, screenshot.content.len);
             const chunk: protocol.Response = .{
                 .id = id,
                 .success = true,
-                .result = .{
-                    .screenshot_chunk = .{
-                        .index = index,
-                        .data = screenshot.content[offset..next],
-                    },
-                },
+                .result = .{ .screenshot_chunk = .{
+                    .index = chunk_index,
+                    .data = screenshot.content[offset..next],
+                } },
             };
-            try self.sendResponse(fd, chunk);
-            index += 1;
+            try self.queueSerializedResponse(client, chunk);
+            chunk_index += 1;
             offset = next;
         }
 
         const end: protocol.Response = .{
             .id = id,
             .success = true,
-            .result = .{
-                .screenshot_end = .{
-                    .chunks = index,
-                    .total_bytes = @intCast(screenshot.content.len),
-                },
-            },
+            .result = .{ .screenshot_end = .{
+                .chunks = chunk_index,
+                .total_bytes = @intCast(screenshot.content.len),
+            } },
         };
-        try self.sendResponse(fd, end);
+        try self.queueSerializedResponse(client, end);
+    }
+
+    fn markClientClosing(self: *Daemon, client: *ClientConn) void {
+        _ = self;
+        client.phase = .closing;
+    }
+
+    fn cleanupClosedClients(self: *Daemon) void {
+        var to_remove = std.array_list.Managed(posix.socket_t).init(self.allocator);
+        defer to_remove.deinit();
+
+        var it = self.clients.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.*.phase == .closing) {
+                to_remove.append(entry.key_ptr.*) catch break;
+            }
+        }
+
+        for (to_remove.items) |fd| {
+            if (self.clients.fetchRemove(fd)) |kv| {
+                kv.value.deinit();
+                self.allocator.destroy(kv.value);
+            }
+        }
+    }
+
+    fn closeAllClients(self: *Daemon) void {
+        var it = self.clients.iterator();
+        while (it.next()) |entry| {
+            entry.value_ptr.*.deinit();
+            self.allocator.destroy(entry.value_ptr.*);
+        }
+        self.clients.clearRetainingCapacity();
     }
 
     /// Free dynamically allocated response data
@@ -782,7 +1160,7 @@ pub const Daemon = struct {
         };
     }
 
-    /// Stop the daemon
+    /// Stop the daemon.
     pub fn stop(self: *Daemon) void {
         self.running.store(false, .seq_cst);
 
@@ -791,7 +1169,6 @@ pub const Daemon = struct {
             self.server_fd = null;
         }
 
-        // Clean up files
         std.fs.cwd().deleteFile(self.socket_path) catch |err| {
             if (err != error.FileNotFound)
                 log.warn("Failed to remove socket: {}", .{err});
@@ -869,12 +1246,10 @@ const signal_map = .{
 
 /// Parse a signal name (e.g. "TERM", "SIGTERM") or number (e.g. "15") into a signal value.
 fn parseSignal(name: []const u8) ?u6 {
-    // Try numeric first
     if (std.fmt.parseInt(u6, name, 10)) |sig| {
         return sig;
     } else |_| {}
 
-    // Strip optional "SIG" prefix and match against comptime map
     const bare = if (std.mem.startsWith(u8, name, "SIG")) name[3..] else name;
 
     inline for (signal_map) |entry| {
@@ -892,19 +1267,16 @@ fn errorResponse(id: []const u8, code: protocol.ErrorCode, message: []const u8) 
     };
 }
 
-/// Get the socket path for the daemon
+/// Get the socket path for the daemon.
 pub fn getSocketPath(allocator: Allocator) ![]const u8 {
-    // Check environment variable first
     if (std.posix.getenv("BOOTTY_SOCKET")) |path| {
         return try allocator.dupe(u8, path);
     }
 
-    // Use XDG_RUNTIME_DIR if available
     if (std.posix.getenv("XDG_RUNTIME_DIR")) |runtime_dir| {
         return try std.fmt.allocPrint(allocator, "{s}/bootty.sock", .{runtime_dir});
     }
 
-    // Fall back to /tmp
     return allocator.dupe(u8, "/tmp/bootty.sock");
 }
 
@@ -930,28 +1302,22 @@ pub fn getLogPath(allocator: Allocator) ![]const u8 {
 test "parseSignal handles numeric, named, prefixed, case-insensitive, and unknown" {
     const expect = std.testing.expectEqual;
 
-    // Numeric
     try expect(@as(?u6, 15), parseSignal("15"));
     try expect(@as(?u6, 9), parseSignal("9"));
 
-    // Named
     try expect(@as(?u6, posix.SIG.TERM), parseSignal("TERM"));
     try expect(@as(?u6, posix.SIG.KILL), parseSignal("KILL"));
     try expect(@as(?u6, posix.SIG.HUP), parseSignal("HUP"));
 
-    // SIG prefix
     try expect(@as(?u6, posix.SIG.TERM), parseSignal("SIGTERM"));
     try expect(@as(?u6, posix.SIG.KILL), parseSignal("SIGKILL"));
 
-    // Case insensitive
     try expect(@as(?u6, posix.SIG.TERM), parseSignal("term"));
     try expect(@as(?u6, posix.SIG.HUP), parseSignal("SIGhup"));
 
-    // Unknown / invalid
     try expect(@as(?u6, null), parseSignal("BOGUS"));
     try expect(@as(?u6, null), parseSignal(""));
     try expect(@as(?u6, null), parseSignal("SIG"));
-    // u6 max is 63, "99" overflows
     try expect(@as(?u6, null), parseSignal("99"));
 }
 

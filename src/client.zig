@@ -169,9 +169,30 @@ pub const Client = struct {
     }
 
     /// Send a request and wait for response.
-    /// Reconnects automatically since the daemon handles one request
-    /// per connection.
+    /// Retries once if we hit a stale/closing daemon connection.
     pub fn request(self: *Client, cmd: protocol.Command) !ParsedResponse {
+        var attempt: u8 = 0;
+        while (attempt < 2) : (attempt += 1) {
+            return self.requestOnce(cmd) catch |err| switch (err) {
+                error.NotConnected,
+                error.EmptyResponse,
+                error.ConnectionClosed,
+                => {
+                    self.disconnect();
+                    self.connect() catch {
+                        if (attempt == 1) return err;
+                        continue;
+                    };
+                    if (attempt == 1) return err;
+                    continue;
+                },
+                else => return err,
+            };
+        }
+        return error.NotConnected;
+    }
+
+    fn requestOnce(self: *Client, cmd: protocol.Command) !ParsedResponse {
         self.disconnect();
         if (!self.tryConnect()) return error.NotConnected;
         const fd = self.fd orelse return error.NotConnected;
@@ -192,13 +213,14 @@ pub const Client = struct {
         try writeAll(fd, json);
         try writeAll(fd, "\n");
 
-        const first_line = try self.readLine(fd);
+        const response_timeout_ms = responseTimeoutMs(cmd);
+        const first_line = try self.readLineWithTimeout(fd, response_timeout_ms);
         defer self.allocator.free(first_line);
 
         var parsed = try protocol.parseResponse(self.allocator, first_line);
         if (parsed.value.result) |result| {
             if (result == .screenshot_begin) {
-                return self.reassembleScreenshot(fd, &parsed);
+                return self.reassembleScreenshot(fd, &parsed, response_timeout_ms);
             }
         }
 
@@ -211,7 +233,12 @@ pub const Client = struct {
     }
 
     /// Reassemble a streamed screenshot from begin/chunk/end messages.
-    fn reassembleScreenshot(self: *Client, fd: posix.socket_t, parsed: *std.json.Parsed(protocol.Response)) !ParsedResponse {
+    fn reassembleScreenshot(
+        self: *Client,
+        fd: posix.socket_t,
+        parsed: *std.json.Parsed(protocol.Response),
+        timeout_ms: u64,
+    ) !ParsedResponse {
         const begin = parsed.value.result.?.screenshot_begin;
         const id_copy = try self.allocator.dupe(u8, parsed.value.id);
         parsed.deinit();
@@ -221,7 +248,7 @@ pub const Client = struct {
         var chunk_count: u32 = 0;
 
         while (true) {
-            const line = try self.readLine(fd);
+            const line = try self.readLineWithTimeout(fd, timeout_ms);
             defer self.allocator.free(line);
 
             var part = try protocol.parseResponse(self.allocator, line);
@@ -265,9 +292,11 @@ pub const Client = struct {
         };
     }
 
-    fn readLine(self: *Client, fd: posix.socket_t) ![]u8 {
+    fn readLineWithTimeout(self: *Client, fd: posix.socket_t, timeout_ms: u64) ![]u8 {
         var line = std.array_list.Managed(u8).init(self.allocator);
         errdefer line.deinit();
+
+        const deadline = std.time.milliTimestamp() + @as(i64, @intCast(timeout_ms));
 
         while (true) {
             if (self.read_pos < self.read_len) {
@@ -284,6 +313,7 @@ pub const Client = struct {
                 }
             }
 
+            try pollReadable(fd, deadline);
             const n = try posix.read(fd, self.read_buf[0..]);
             if (n == 0) break;
             self.read_len = n;
@@ -292,6 +322,40 @@ pub const Client = struct {
 
         if (line.items.len == 0) return error.EmptyResponse;
         return line.toOwnedSlice();
+    }
+
+    fn pollReadable(fd: posix.socket_t, deadline: i64) !void {
+        var poll_fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+
+        while (true) {
+            const now = std.time.milliTimestamp();
+            if (now >= deadline) {
+                return error.ResponseTimeout;
+            }
+
+            const remaining_ms: i32 = @intCast(@max(@as(i64, 1), deadline - now));
+            const ready = try posix.poll(poll_fds[0..], remaining_ms);
+            if (ready == 0) continue;
+
+            const revents = poll_fds[0].revents;
+            if ((revents & posix.POLL.IN) != 0) return;
+            if ((revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0) {
+                return error.ConnectionClosed;
+            }
+        }
+    }
+
+    fn responseTimeoutMs(cmd: protocol.Command) u64 {
+        const default_timeout_ms: u64 = 30_000;
+        const screenshot_timeout_ms: u64 = 60_000;
+        const wait_max_timeout_ms: u64 = 300_000;
+        const response_slack_ms: u64 = 5_000;
+
+        return switch (cmd) {
+            .wait => |params| @min(params.timeout_ms orelse default_timeout_ms, wait_max_timeout_ms) + response_slack_ms,
+            .screenshot => screenshot_timeout_ms,
+            else => default_timeout_ms,
+        };
     }
 
     // Convenience methods for common operations

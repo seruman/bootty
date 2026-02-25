@@ -12,6 +12,10 @@
             .url = "git+https://github.com/mnemnion/mvzr#v0.3.7",
             .hash = "mvzr-0.3.7-ZSOky5FtAQB2VrFQPNbXHQCFJxWTMAYEK7ljYEaMR6jt",
         },
+        .libxev = .{
+            .url = "git+https://github.com/mitchellh/libxev?ref=main#78781eef639f9eb9935b067b4bbc1e69254bda3d",
+            .hash = "libxev-0.0.0-86vtc3kbEwBykzpSo2s87dYDs1G0fPxn__T4tG5AipAN",
+        },
     },
     .paths = .{
         "build.zig",

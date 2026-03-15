@@ -3,7 +3,7 @@ Bootty Protocol
 
 Bootty uses newline-delimited JSON over a Unix socket. Each request is a
 single JSON object on one line. Each response is a single JSON object on one
-line. Large screenshots may be streamed as multiple response lines.
+line. Screenshots may be streamed as multiple response lines.
 
 Requests
 --------
@@ -14,7 +14,7 @@ Each request has an id and a command:
 { "id": "abc123", "command": { "spawn": { "cols": 80, "rows": 24 } } }
 ```
 
-Command payloads (fields omitted are optional):
+Command payloads (fields omitted are optional). Unknown request fields are rejected so clients get an explicit error instead of a silently ignored typo:
 
 - spawn: { shell, args, cols, rows, cwd, name, env }
 - send: { session, text, keys, mouse }
@@ -74,6 +74,16 @@ The `mouse` field in `send` commands is a JSON object:
 - end_row/end_col: optional release position for drag
 - modifiers: { shift, ctrl, alt }
 
+Send semantics
+--------------
+
+`send` is an ordered, best-effort input operation.
+
+- If a request includes multiple input forms, bootty applies them in the fixed order `text`, then `keys`, then `mouse`.
+- Validation errors reject the whole request before bootty writes anything to the PTY.
+- `send` is still not atomic overall. If a later PTY write fails, earlier bytes from the same request may already have been delivered.
+- Clients that need confirmation should follow a `send` with `wait`, `screenshot`, or `info` rather than assuming that an error means nothing was delivered.
+
 Screenshot formats
 ------------------
 
@@ -96,13 +106,14 @@ Result types:
 - screenshot_begin: { format, cols, rows, cursor, total_bytes }
 - screenshot_chunk: { index, data }
 - screenshot_end: { chunks, total_bytes }
-- sessions: [ { id, name, command, created_at, cols, rows } ]
-- session_detail: { id, name, command, created_at, cols, rows, pid, alive, cursor, exit_code }
+- sessions: [ { id, name, command, created_at, cols, rows, recording, recording_failed } ]
+- session_detail: { id, name, command, created_at, cols, rows, pid, alive, cursor, exit_code, recording, recording_failed }
 - wait: { found, matched_text, elapsed_ms }
 - ok: string
 
 Cursor objects include `{ row, col, visible }` with 0-indexed positions.
 For non-regex wait matches, `matched_text` is null.
+When recording is enabled, `recording` is true. If the recorder later disables itself after an I/O or allocation failure, `recording_failed` becomes true so clients can detect the degraded session state.
 
 Error codes
 -----------
@@ -119,12 +130,17 @@ Error codes
 Streaming screenshots
 ---------------------
 
-If a screenshot is large, the daemon may stream it as multiple responses:
+The daemon may stream a screenshot as multiple responses:
 
 1) screenshot_begin
 2) one or more screenshot_chunk responses
 3) screenshot_end
 
 Clients should concatenate chunk data in order and reconstruct a single
-screenshot payload. For small screenshots, the daemon will return a single
+screenshot payload. Clients must accept either the streamed form or a single
 screenshot result.
+
+A screenshot reflects only terminal state that the daemon has already
+processed. It does not wait for pending PTY output, and it does not guarantee
+that output triggered by an immediately preceding `send` request is already
+visible.

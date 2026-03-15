@@ -10,6 +10,10 @@ const vt_handler = @import("vt_handler.zig");
 const Recorder = @import("recorder.zig").Recorder;
 
 pub const Session = struct {
+    // Session objects are owned by SessionManager while present in its maps.
+    // The daemon owns the PTY read watcher for each live session and keeps the
+    // backing Session allocation alive after detach until the watcher finishes
+    // draining the PTY and destroys the session.
     id: SessionId,
     name: ?[]const u8,
     command: []const u8,
@@ -20,16 +24,22 @@ pub const Session = struct {
     exit_code: ?u8 = null,
     recorder: ?Recorder = null,
 
-    // Background reader thread state
-    read_thread: ?std.Thread = null,
-    running: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
+    // Set by the daemon while a libxev PTY watcher owns the live read path for
+    // this session. Direct-destroy SessionManager helpers assert this is false
+    // so live daemon sessions cannot bypass watcher-managed teardown.
+    watcher_owned: bool = false,
     terminal_mutex: std.Thread.Mutex = .{},
-    pending_resize: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
-    // Persistent VT parser state (survives across reads so split escape
+    // Persistent VT parser state (survives across callbacks so split escape
     // sequences are handled correctly)
     vt_stream: ?vt_handler.Stream = null,
     write_ctx: ?WriteCtx = null,
+
+    // Protected by SessionManager.mutex. Once closing becomes true, the session
+    // is detached from the manager maps and destroyed only after ref_count
+    // reaches zero.
+    ref_count: usize = 0,
+    closing: bool = false,
 
     pub const WriteCtx = struct {
         pty: *Pty,
@@ -52,108 +62,48 @@ pub const Session = struct {
     }
 
     pub fn deinit(self: *Session) void {
-        // Stop the read thread
-        self.running.store(false, .seq_cst);
-        if (self.read_thread) |thread| {
-            thread.join();
-        }
+        self.deinitWithPtyMode(.graceful);
+    }
 
+    pub fn deinitAbandonPty(self: *Session) void {
+        self.deinitWithPtyMode(.abandon);
+    }
+
+    fn deinitWithPtyMode(self: *Session, mode: enum { graceful, abandon }) void {
         if (self.recorder) |*rec| {
             rec.close();
         }
 
         if (self.vt_stream) |*s| s.deinit();
         self.terminal.deinit();
-        self.pty.close();
+        switch (mode) {
+            .graceful => {
+                // Daemon-owned live sessions must already have drained or
+                // detached before they reach the synchronous PTY fallback.
+                std.debug.assert(self.pty.master_fd < 0 or self.pty.child_pid == null);
+                self.pty.close();
+            },
+            .abandon => self.pty.abandon(),
+        }
         if (self.name) |n| self.allocator.free(n);
         self.allocator.free(self.command);
     }
 
-    /// Start the background PTY reader thread
-    pub fn startReader(self: *Session) !void {
-        self.read_thread = try std.Thread.spawn(.{}, readThread, .{self});
-    }
+    /// Feed one PTY byte chunk through the persistent parser. The daemon PTY
+    /// watcher calls this from xev read callbacks so parser and recorder state
+    /// stay identical to the old reader-thread path.
+    pub fn processPtyBytes(self: *Session, data: []const u8) void {
+        if (self.recorder) |*rec| {
+            rec.writeOutput(data);
+        }
 
-    /// Background thread that reads from PTY and processes VT sequences.
-    /// Uses the persistent vt_stream so parse state survives across reads
-    /// (split escape sequences are handled correctly).
-    fn readThread(self: *Session) void {
-        std.log.info("readThread started for session", .{});
+        self.terminal_mutex.lock();
+        defer self.terminal_mutex.unlock();
+        std.debug.assert(self.vt_stream != null);
 
-        var buffer: [4096]u8 = undefined;
-        var poll_fds = [_]std.posix.pollfd{
-            .{ .fd = self.pty.master_fd, .events = std.posix.POLL.IN, .revents = 0 },
+        self.vt_stream.?.nextSlice(data) catch |err| {
+            std.log.err("VT parse error: {}", .{err});
         };
-
-        var poll_count: u64 = 0;
-        while (self.running.load(.seq_cst)) {
-            const poll_result = std.posix.poll(&poll_fds, 100) catch |err| {
-                std.log.err("readThread poll error: {} — RESTARTING poll", .{err});
-                continue;
-            };
-            poll_count += 1;
-
-            if (poll_result == 0) {
-                if (poll_count % 50 == 0) {
-                    std.log.info("readThread heartbeat: alive, poll_count={}, fd={}", .{ poll_count, poll_fds[0].fd });
-                }
-                continue;
-            }
-
-            if (!self.handlePollEvents(poll_fds[0].revents)) break;
-            self.drainPty(&buffer);
-        }
-
-        std.log.info("readThread exiting: running flag cleared", .{});
-    }
-
-    /// Check poll revents for fatal conditions. Returns false if thread should exit.
-    fn handlePollEvents(self: *Session, revents: i16) bool {
-        if (revents & std.posix.POLL.ERR != 0 or revents & std.posix.POLL.NVAL != 0) {
-            std.log.info("readThread exiting: poll returned ERR/NVAL (revents=0x{x})", .{revents});
-            self.running.store(false, .seq_cst);
-            return false;
-        }
-        if (revents & std.posix.POLL.HUP != 0) {
-            std.log.info("readThread exiting: POLLHUP (child process closed)", .{});
-            self.running.store(false, .seq_cst);
-            return false;
-        }
-        return true;
-    }
-
-    /// Drain all available PTY data and feed it through the VT parser.
-    fn drainPty(self: *Session, buffer: *[4096]u8) void {
-        while (true) {
-            const n = self.pty.read(buffer) catch |err| {
-                if (err == error.WouldBlock) break;
-                std.log.err("readThread read error: {}", .{err});
-                self.running.store(false, .seq_cst);
-                break;
-            };
-            if (n == 0) {
-                std.log.info("readThread exiting: read returned 0 (EOF)", .{});
-                self.running.store(false, .seq_cst);
-                break;
-            }
-
-            if (self.recorder) |*rec| {
-                rec.writeOutput(buffer[0..n]);
-            }
-
-            std.log.info("PTY read {} bytes", .{n});
-            {
-                self.terminal_mutex.lock();
-                defer self.terminal_mutex.unlock();
-                self.vt_stream.?.nextSlice(buffer[0..n]) catch |err| {
-                    std.log.err("VT parse error: {}", .{err});
-                };
-            }
-            std.log.debug("PTY processed, cursor at: ({},{})", .{
-                self.terminal.inner.screens.active.cursor.y,
-                self.terminal.inner.screens.active.cursor.x,
-            });
-        }
     }
 };
 
@@ -224,14 +174,22 @@ pub const SessionId = struct {
     }
 };
 
-/// Guard that holds the session manager lock while providing access to a session.
-/// Caller must call deinit() or use `defer guard.deinit()` to release the lock.
+/// Guard that keeps a session alive after lookup without holding the manager
+/// lock for the full request. The SessionManager must outlive every guard.
+/// Caller must call deinit() to release the ref.
 pub const SessionGuard = struct {
     session: *Session,
     manager: *SessionManager,
 
     pub fn deinit(self: *SessionGuard) void {
-        self.manager.mutex.unlock();
+        self.manager.mutex.lock();
+        defer self.manager.mutex.unlock();
+
+        std.debug.assert(self.session.ref_count > 0);
+        self.session.ref_count -= 1;
+        if (self.session.closing and self.session.ref_count == 0) {
+            self.manager.cond.signal();
+        }
     }
 };
 
@@ -240,7 +198,13 @@ pub const SessionManager = struct {
     names: std.StringHashMap(SessionId),
     allocator: Allocator,
     mutex: std.Thread.Mutex = .{},
+    cond: std.Thread.Condition = .{},
     last_session: ?SessionId = null,
+
+    pub const CreateResult = struct {
+        id: SessionId,
+        session: *Session,
+    };
 
     const max_sessions = 100;
 
@@ -254,21 +218,14 @@ pub const SessionManager = struct {
     }
 
     pub fn deinit(self: *SessionManager) void {
+        self.closeAll();
+
         self.mutex.lock();
         defer self.mutex.unlock();
-
-        var it = self.sessions.valueIterator();
-        while (it.next()) |session_ptr| {
-            session_ptr.*.deinit();
-            self.allocator.destroy(session_ptr.*);
-        }
+        std.debug.assert(self.sessions.count() == 0);
+        std.debug.assert(self.names.count() == 0);
 
         self.sessions.deinit();
-
-        var name_it = self.names.keyIterator();
-        while (name_it.next()) |key_ptr| {
-            self.allocator.free(key_ptr.*);
-        }
         self.names.deinit();
     }
 
@@ -282,16 +239,13 @@ pub const SessionManager = struct {
         cwd: ?[]const u8,
         env: ?[]const []const u8,
         record_path: ?[]const u8,
-    ) !SessionId {
+    ) !CreateResult {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        // Check limits
         if (self.sessions.count() >= max_sessions) {
             return error.TooManySessions;
         }
-
-        // Validate and check for duplicate name
         if (name) |n| {
             if (!isValidName(n)) return error.InvalidName;
             if (self.names.contains(n)) return error.DuplicateName;
@@ -300,14 +254,9 @@ pub const SessionManager = struct {
         const session = try self.initSession(command, name, cols, rows, cwd, env, record_path);
         errdefer self.allocator.destroy(session);
 
-        const id = session.id;
-        try self.registerSession(id, session, name);
-
-        // Initialize persistent VT stream, then start reader thread
         session.initStream();
-        try session.startReader();
-
-        return id;
+        try self.registerSession(session.id, session, name);
+        return .{ .id = session.id, .session = session };
     }
 
     /// Allocate and initialize a session with PTY and terminal.
@@ -341,7 +290,7 @@ pub const SessionManager = struct {
         var recorder: ?Recorder = null;
         if (record_path) |rp| {
             const shell = if (command.len > 0) command[0] else null;
-            recorder = Recorder.init(rp, cols, rows, shell) catch |err| {
+            recorder = Recorder.init(self.allocator, rp, cols, rows, shell) catch |err| {
                 std.log.err("Failed to open recording file '{s}': {}", .{ rp, err });
                 return err;
             };
@@ -383,42 +332,17 @@ pub const SessionManager = struct {
     }
 
     /// Resolve a session by identifier.
-    /// Returns a guard that holds the mutex lock - caller must call guard.deinit()
-    /// or use `defer guard.deinit()` to release the lock.
+    /// Returns a guard that keeps the session alive without holding the manager
+    /// mutex across the full request handler.
     pub fn resolve(self: *SessionManager, identifier: ?[]const u8) !SessionGuard {
         self.mutex.lock();
         errdefer self.mutex.unlock();
 
-        const id = if (identifier) |ident| blk: {
-            // Try as UUID first
-            if (SessionId.fromString(ident)) |uuid| {
-                break :blk uuid;
-            }
-            // Try as name
-            if (self.names.get(ident)) |uuid| {
-                break :blk uuid;
-            }
-            return error.SessionNotFound;
-        } else blk: {
-            // Use last active session if available
-            if (self.last_session) |last_id| {
-                if (self.sessions.contains(last_id)) {
-                    break :blk last_id;
-                }
-            }
-            // No identifier - try "default" name
-            if (self.names.get("default")) |uuid| {
-                break :blk uuid;
-            }
-            // Or return first session
-            var it = self.sessions.keyIterator();
-            if (it.next()) |key| {
-                break :blk key.*;
-            }
-            return error.SessionNotFound;
-        };
+        const session = try self.resolveUnlocked(identifier);
+        if (session.closing) return error.SessionNotFound;
 
-        const session = self.sessions.get(id) orelse return error.SessionNotFound;
+        session.ref_count += 1;
+        self.mutex.unlock();
         return .{ .session = session, .manager = self };
     }
 
@@ -429,24 +353,83 @@ pub const SessionManager = struct {
         return self.sessions.count();
     }
 
-    /// Close a session
-    pub fn close(self: *SessionManager, identifier: ?[]const u8) !void {
+    /// Detach a session from the manager and return it to the caller. The
+    /// caller becomes responsible for eventually calling deinit() and destroy().
+    pub fn take(self: *SessionManager, identifier: ?[]const u8) !*Session {
+        self.mutex.lock();
+        errdefer self.mutex.unlock();
+
+        const session = try self.resolveUnlocked(identifier);
+        self.detachSessionLocked(session);
+        while (session.ref_count != 0) {
+            self.cond.wait(&self.mutex);
+        }
+        self.mutex.unlock();
+        return session;
+    }
+
+    /// Detach a specific session pointer if it is still managed.
+    pub fn detachIfPresent(self: *SessionManager, session: *Session) bool {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        const session = try self.resolveUnlocked(identifier);
-        const id = session.id;
+        const managed = self.sessions.get(session.id) orelse return false;
+        if (managed != session or session.closing) return false;
 
-        // Remove from names map and free the duplicated key
+        self.detachSessionLocked(session);
+        while (session.ref_count != 0) {
+            self.cond.wait(&self.mutex);
+        }
+        return true;
+    }
+
+    /// Close a session.
+    pub fn close(self: *SessionManager, identifier: ?[]const u8) !void {
+        const session = try self.take(identifier);
+        assertDirectDestroySafe(session);
+        session.deinit();
+        self.allocator.destroy(session);
+    }
+
+    /// Close every session managed by this instance.
+    pub fn closeAll(self: *SessionManager) void {
+        self.mutex.lock();
+
+        var closing = std.array_list.Managed(*Session).init(self.allocator);
+        defer closing.deinit();
+
+        var it = self.sessions.valueIterator();
+        while (it.next()) |session_ptr| {
+            closing.append(session_ptr.*) catch continue;
+        }
+
+        for (closing.items) |session| {
+            self.detachSessionLocked(session);
+            while (session.ref_count != 0) {
+                self.cond.wait(&self.mutex);
+            }
+        }
+        self.mutex.unlock();
+
+        for (closing.items) |session| {
+            assertDirectDestroySafe(session);
+            session.deinit();
+            self.allocator.destroy(session);
+        }
+    }
+
+    fn detachSessionLocked(self: *SessionManager, session: *Session) void {
+        const id = session.id;
+        std.debug.assert(!session.closing);
+        session.closing = true;
+
         if (session.name) |n| {
             if (self.names.fetchRemove(n)) |kv| {
                 self.allocator.free(kv.key);
             }
         }
 
-        // Remove from sessions
         _ = self.sessions.remove(id);
-
         if (self.last_session) |last_id| {
             if (last_id.eql(id)) {
                 self.last_session = null;
@@ -456,10 +439,6 @@ pub const SessionManager = struct {
                 }
             }
         }
-
-        // Cleanup
-        session.deinit();
-        self.allocator.destroy(session);
     }
 
     fn resolveUnlocked(self: *SessionManager, identifier: ?[]const u8) !*Session {
@@ -490,12 +469,12 @@ pub const SessionManager = struct {
         return self.sessions.get(id) orelse error.SessionNotFound;
     }
 
-    /// Get detailed info for a single session
+    /// Get detailed info for a single session.
     pub fn getInfo(self: *SessionManager, allocator: Allocator, identifier: ?[]const u8) !protocol.SessionDetail {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        var guard = try self.resolve(identifier);
+        defer guard.deinit();
 
-        const session = try self.resolveUnlocked(identifier);
+        const session = guard.session;
         const id_str = session.id.toString();
 
         session.terminal_mutex.lock();
@@ -506,6 +485,8 @@ pub const SessionManager = struct {
         session.terminal_mutex.unlock();
 
         const alive = !session.pty.hasExited();
+        const recording = session.recorder != null;
+        const recording_failed = if (session.recorder) |*rec| rec.failed else false;
 
         return .{
             .id = try allocator.dupe(u8, &id_str),
@@ -521,81 +502,115 @@ pub const SessionManager = struct {
                 .col = @intCast(cursor_x),
             },
             .exit_code = session.pty.exitCode(),
+            .recording = recording,
+            .recording_failed = recording_failed,
         };
     }
 
-    /// List all sessions
+    /// List all sessions.
     pub fn list(self: *SessionManager, allocator: Allocator) ![]protocol.SessionInfo {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        var guards = std.array_list.Managed(SessionGuard).init(allocator);
+        defer {
+            for (guards.items) |*guard| guard.deinit();
+            guards.deinit();
+        }
+        try guards.ensureTotalCapacity(max_sessions);
 
-        var infos = try allocator.alloc(protocol.SessionInfo, self.sessions.count());
-        var i: usize = 0;
+        self.mutex.lock();
+        var locked = true;
+        defer if (locked) self.mutex.unlock();
 
         var it = self.sessions.valueIterator();
         while (it.next()) |session_ptr| {
             const session = session_ptr.*;
-            const id_str = session.id.toString();
+            if (session.closing) continue;
 
-            // Lock terminal_mutex to read cols/rows safely (may be mid-resize)
-            session.terminal_mutex.lock();
-            const cols = session.terminal.cols;
-            const rows = session.terminal.rows;
-            session.terminal_mutex.unlock();
+            session.ref_count += 1;
+            guards.appendAssumeCapacity(.{ .session = session, .manager = self });
+        }
+        locked = false;
+        self.mutex.unlock();
 
-            infos[i] = .{
-                .id = try allocator.dupe(u8, &id_str),
-                .name = if (session.name) |n| try allocator.dupe(u8, n) else null,
-                .command = try allocator.dupe(u8, session.command),
-                .created_at = session.created_at,
-                .cols = cols,
-                .rows = rows,
-            };
+        const infos = try allocator.alloc(protocol.SessionInfo, guards.items.len);
+        var i: usize = 0;
+        errdefer freeSessionInfos(allocator, infos[0..i]);
+
+        for (guards.items) |guard| {
+            infos[i] = try cloneSessionInfo(allocator, guard.session);
             i += 1;
         }
-
         return infos;
     }
 
-    /// Clean up dead sessions
+    /// Clean up dead sessions.
     pub fn cleanupDead(self: *SessionManager) void {
         self.mutex.lock();
-        defer self.mutex.unlock();
 
-        var dead = std.array_list.Managed(SessionId).init(self.allocator);
+        var dead = std.array_list.Managed(*Session).init(self.allocator);
         defer dead.deinit();
 
-        var it = self.sessions.iterator();
-        while (it.next()) |entry| {
-            if (entry.value_ptr.*.pty.hasExited()) {
-                dead.append(entry.key_ptr.*) catch continue;
+        var it = self.sessions.valueIterator();
+        while (it.next()) |session_ptr| {
+            if (session_ptr.*.watcher_owned) continue;
+            if (session_ptr.*.pty.hasExited()) {
+                dead.append(session_ptr.*) catch continue;
             }
         }
 
-        for (dead.items) |id| {
-            if (self.sessions.get(id)) |session| {
-                if (session.name) |n| {
-                    if (self.names.fetchRemove(n)) |kv| {
-                        self.allocator.free(kv.key);
-                    }
-                }
-                session.deinit();
-                self.allocator.destroy(session);
+        for (dead.items) |session| {
+            self.detachSessionLocked(session);
+            while (session.ref_count != 0) {
+                self.cond.wait(&self.mutex);
             }
-            _ = self.sessions.remove(id);
         }
+        self.mutex.unlock();
 
-        if (self.last_session) |last_id| {
-            if (!self.sessions.contains(last_id)) {
-                self.last_session = null;
-                var first_it = self.sessions.keyIterator();
-                if (first_it.next()) |key| {
-                    self.last_session = key.*;
-                }
-            }
+        for (dead.items) |session| {
+            assertDirectDestroySafe(session);
+            session.deinit();
+            self.allocator.destroy(session);
         }
     }
 };
+
+fn assertDirectDestroySafe(session: *const Session) void {
+    std.debug.assert(!session.watcher_owned);
+    std.debug.assert(session.pty.master_fd < 0 or session.pty.child_pid == null);
+}
+
+fn cloneSessionInfo(allocator: Allocator, session: *Session) !protocol.SessionInfo {
+    const id_str = session.id.toString();
+    const id = try allocator.dupe(u8, &id_str);
+    errdefer allocator.free(id);
+
+    const name = if (session.name) |n| try allocator.dupe(u8, n) else null;
+    errdefer if (name) |n| allocator.free(n);
+
+    const command = try allocator.dupe(u8, session.command);
+    errdefer allocator.free(command);
+
+    session.terminal_mutex.lock();
+    defer session.terminal_mutex.unlock();
+
+    return .{
+        .id = id,
+        .name = name,
+        .command = command,
+        .created_at = session.created_at,
+        .cols = session.terminal.cols,
+        .rows = session.terminal.rows,
+        .recording = session.recorder != null,
+        .recording_failed = if (session.recorder) |*rec| rec.failed else false,
+    };
+}
+
+fn freeSessionInfos(allocator: Allocator, infos: []const protocol.SessionInfo) void {
+    for (infos) |info| {
+        allocator.free(info.id);
+        if (info.name) |name| allocator.free(name);
+        allocator.free(info.command);
+    }
+}
 
 /// Validate session name: non-empty, max 64 chars, alphanumeric + underscore/hyphen.
 fn isValidName(name: []const u8) bool {
@@ -637,8 +652,30 @@ fn createTestSession(allocator: Allocator, name: ?[]const u8) !struct { id: Sess
         .pty = Pty{ .master_fd = -1, .slave_fd = -1, .rows = 24, .cols = 80 },
         .allocator = allocator,
     };
-    session.running.store(false, .seq_cst);
     return .{ .id = id, .session = session };
+}
+
+test "split escape sequences survive multiple PTY chunks" {
+    const allocator = std.testing.allocator;
+    const t = try createTestSession(allocator, null);
+    defer {
+        t.session.deinit();
+        allocator.destroy(t.session);
+    }
+
+    t.session.initStream();
+    t.session.processPtyBytes("stale");
+    t.session.processPtyBytes("\x1b[");
+    t.session.processPtyBytes("2J\x1b[");
+    t.session.processPtyBytes("Hfresh");
+
+    t.session.terminal_mutex.lock();
+    const plain_text = try t.session.terminal.plainText();
+    t.session.terminal_mutex.unlock();
+    defer allocator.free(plain_text);
+
+    try std.testing.expect(std.mem.indexOf(u8, plain_text, "fresh") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain_text, "stale") == null);
 }
 
 test "resolve by UUID" {
@@ -681,6 +718,21 @@ test "resolve null uses last session" {
     var guard = try mgr.resolve(null);
     try std.testing.expect(guard.session.id.eql(t.id));
     guard.deinit();
+}
+
+test "resolve guard releases manager mutex" {
+    const allocator = std.testing.allocator;
+    var mgr = SessionManager.init(allocator);
+    defer mgr.deinit();
+
+    const t = try createTestSession(allocator, null);
+    try mgr.sessions.put(t.id, t.session);
+
+    var guard = try mgr.resolve(null);
+    defer guard.deinit();
+
+    try std.testing.expect(mgr.mutex.tryLock());
+    mgr.mutex.unlock();
 }
 
 test "resolve null falls back to first session" {

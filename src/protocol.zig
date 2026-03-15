@@ -195,6 +195,8 @@ pub const SessionInfo = struct {
     created_at: i64,
     cols: u16,
     rows: u16,
+    recording: bool = false,
+    recording_failed: bool = false,
 };
 
 pub const SessionDetail = struct {
@@ -208,6 +210,8 @@ pub const SessionDetail = struct {
     alive: bool,
     cursor: CursorPosition,
     exit_code: ?u8 = null,
+    recording: bool = false,
+    recording_failed: bool = false,
 };
 
 pub const WaitResult = struct {
@@ -232,7 +236,6 @@ pub const ErrorCode = enum {
     duplicate_name,
 };
 
-// JSON serialization helpers
 pub fn serialize(allocator: Allocator, value: anytype) ![]u8 {
     var list = std.array_list.Managed(u8).init(allocator);
     errdefer list.deinit();
@@ -242,7 +245,7 @@ pub fn serialize(allocator: Allocator, value: anytype) ![]u8 {
 
 pub fn parseRequest(allocator: Allocator, json_data: []const u8) !std.json.Parsed(Request) {
     return std.json.parseFromSlice(Request, allocator, json_data, .{
-        .ignore_unknown_fields = true,
+        .ignore_unknown_fields = false,
         .allocate = .alloc_always,
     });
 }
@@ -408,7 +411,6 @@ test "request round-trip: mouse click with modifiers" {
 test "request round-trip: signal and scroll" {
     const allocator = std.testing.allocator;
 
-    // Signal
     const sig_json = try serialize(allocator, Request{
         .id = "t5",
         .command = .{ .signal = .{ .signal = "TERM", .session = "ed" } },
@@ -418,7 +420,6 @@ test "request round-trip: signal and scroll" {
     defer sig_parsed.deinit();
     try std.testing.expectEqualStrings("TERM", sig_parsed.value.command.signal.signal);
 
-    // Scroll
     const scroll_json = try serialize(allocator, Request{
         .id = "t6",
         .command = .{ .scroll = .{ .direction = .down, .amount = 5 } },
@@ -428,6 +429,15 @@ test "request round-trip: signal and scroll" {
     defer scroll_parsed.deinit();
     try std.testing.expectEqual(ScrollDirection.down, scroll_parsed.value.command.scroll.direction);
     try std.testing.expectEqual(@as(u32, 5), scroll_parsed.value.command.scroll.amount);
+}
+
+test "request rejects unknown fields" {
+    const allocator = std.testing.allocator;
+    const json =
+        \\{"id":"t7","command":{"spawn":{"cols":80,"rows":24,"bogus":true}}}
+    ;
+
+    try std.testing.expectError(error.UnknownField, parseRequest(allocator, json));
 }
 
 test "response round-trip: session_created" {
@@ -453,6 +463,35 @@ test "response round-trip: session_created" {
     try std.testing.expectEqualStrings("abc-123", sc.session_id);
     try std.testing.expectEqualStrings("editor", sc.name.?);
     try std.testing.expectEqual(@as(u16, 80), sc.cols.?);
+}
+
+test "response round-trip: session detail recording state" {
+    const allocator = std.testing.allocator;
+    const json = try serialize(allocator, Response{
+        .id = "r-detail",
+        .success = true,
+        .result = .{ .session_detail = .{
+            .id = "abc-123",
+            .name = "editor",
+            .command = "vim",
+            .created_at = 123,
+            .cols = 80,
+            .rows = 24,
+            .pid = 42,
+            .alive = true,
+            .cursor = .{ .row = 1, .col = 2 },
+            .recording = true,
+            .recording_failed = true,
+        } },
+    });
+    defer allocator.free(json);
+
+    var parsed = try parseResponse(allocator, json);
+    defer parsed.deinit();
+    const detail = parsed.value.result.?.session_detail;
+    try std.testing.expect(detail.recording);
+    try std.testing.expect(detail.recording_failed);
+    try std.testing.expectEqualStrings("vim", detail.command);
 }
 
 test "response round-trip: error" {

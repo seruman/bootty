@@ -6,8 +6,13 @@ const std = @import("std");
 pub const Recorder = struct {
     file: std.fs.File,
     start_time: std.posix.timespec,
+    allocator: std.mem.Allocator,
+    pending: std.array_list.Managed(u8),
+    failed: bool = false,
 
-    pub fn init(path: []const u8, cols: u16, rows: u16, shell: ?[]const u8) !Recorder {
+    const flush_threshold_bytes = 64 * 1024;
+
+    pub fn init(allocator: std.mem.Allocator, path: []const u8, cols: u16, rows: u16, shell: ?[]const u8) !Recorder {
         const file = try std.fs.cwd().createFile(path, .{ .truncate = true });
         errdefer file.close();
 
@@ -30,31 +35,77 @@ pub const Recorder = struct {
         return .{
             .file = file,
             .start_time = try std.posix.clock_gettime(.MONOTONIC),
+            .allocator = allocator,
+            .pending = std.array_list.Managed(u8).init(allocator),
         };
     }
 
     pub fn writeOutput(self: *Recorder, data: []const u8) void {
-        const now = std.posix.clock_gettime(.MONOTONIC) catch return;
+        if (self.failed) return;
+
+        const now = std.posix.clock_gettime(.MONOTONIC) catch {
+            self.disable();
+            return;
+        };
         const elapsed_ns: i128 = (@as(i128, now.sec) * std.time.ns_per_s + now.nsec) -
             (@as(i128, self.start_time.sec) * std.time.ns_per_s + self.start_time.nsec);
         const secs = @as(u64, @intCast(@divFloor(elapsed_ns, std.time.ns_per_s)));
         const frac_us = @as(u64, @intCast(@mod(elapsed_ns, std.time.ns_per_s))) / std.time.ns_per_us;
 
-        var buf: [8192]u8 = undefined;
-        var file_writer = self.file.writerStreaming(&buf);
-        const writer = &file_writer.interface;
-
         var frac_buf: [6]u8 = undefined;
         const frac_str = formatFrac(frac_us, &frac_buf);
 
-        writer.print("[{d}.{s}, \"o\", \"", .{ secs, frac_str }) catch return;
-        jsonEscapeBytes(writer, data) catch return;
-        writer.writeAll("\"]\n") catch return;
-        writer.flush() catch return;
+        var event = std.array_list.Managed(u8).init(self.allocator);
+        defer event.deinit();
+        var writer = event.writer();
+
+        writer.print("[{d}.{s}, \"o\", \"", .{ secs, frac_str }) catch {
+            self.disable();
+            return;
+        };
+        jsonEscapeBytes(&writer, data) catch {
+            self.disable();
+            return;
+        };
+        writer.writeAll("\"]\n") catch {
+            self.disable();
+            return;
+        };
+
+        self.pending.appendSlice(event.items) catch {
+            self.disable();
+            return;
+        };
+
+        if (self.pending.items.len >= flush_threshold_bytes) {
+            self.flushPending() catch self.disable();
+        }
+    }
+
+    pub fn flush(self: *Recorder) void {
+        if (!self.failed) {
+            self.flushPending() catch self.disable();
+        }
     }
 
     pub fn close(self: *Recorder) void {
+        self.flush();
+        self.pending.deinit();
         self.file.close();
+    }
+
+    fn flushPending(self: *Recorder) !void {
+        if (self.pending.items.len == 0) return;
+        try self.file.writeAll(self.pending.items);
+        self.pending.clearRetainingCapacity();
+    }
+
+    fn disable(self: *Recorder) void {
+        if (!self.failed) {
+            std.log.warn("disabling recorder after write failure", .{});
+        }
+        self.failed = true;
+        self.pending.clearRetainingCapacity();
     }
 
     fn formatFrac(frac_us: u64, out: *[6]u8) []const u8 {
@@ -66,8 +117,10 @@ pub const Recorder = struct {
         return out[0..end];
     }
 
-    fn jsonEscapeBytes(writer: *std.Io.Writer, data: []const u8) !void {
-        for (data) |byte| {
+    fn jsonEscapeBytes(writer: anytype, data: []const u8) !void {
+        var index: usize = 0;
+        while (index < data.len) {
+            const byte = data[index];
             switch (byte) {
                 '"' => try writer.writeAll("\\\""),
                 '\\' => try writer.writeAll("\\\\"),
@@ -79,11 +132,21 @@ pub const Recorder = struct {
                 else => {
                     if (byte < 0x20) {
                         try writer.print("\\u{x:0>4}", .{byte});
-                    } else {
+                    } else if (byte < 0x80) {
                         try writer.writeByte(byte);
+                    } else if (std.unicode.utf8ByteSequenceLength(byte)) |len| {
+                        if (index + len <= data.len and std.unicode.utf8ValidateSlice(data[index .. index + len])) {
+                            try writer.writeAll(data[index .. index + len]);
+                            index += len;
+                            continue;
+                        }
+                        try writer.print("\\u00{x:0>2}", .{byte});
+                    } else |_| {
+                        try writer.print("\\u00{x:0>2}", .{byte});
                     }
                 },
             }
+            index += 1;
         }
     }
 };
@@ -100,7 +163,7 @@ test "recorder writes valid asciicast v2" {
     defer std.testing.allocator.free(path);
 
     {
-        var rec = try Recorder.init(path, 80, 24, "/bin/bash");
+        var rec = try Recorder.init(std.testing.allocator, path, 80, 24, "/bin/bash");
         rec.writeOutput("hello\r\n");
         rec.writeOutput("\x1b[31mred\x1b[0m");
         rec.close();
@@ -134,4 +197,37 @@ test "formatFrac strips trailing zeros" {
     try std.testing.expectEqualStrings("0", Recorder.formatFrac(0, &buf));
     try std.testing.expectEqualStrings("123456", Recorder.formatFrac(123456, &buf));
     try std.testing.expectEqualStrings("00001", Recorder.formatFrac(10, &buf));
+}
+
+test "recorder escapes invalid utf8 bytes" {
+    var escaped = std.array_list.Managed(u8).init(std.testing.allocator);
+    defer escaped.deinit();
+
+    var writer = escaped.writer();
+    try Recorder.jsonEscapeBytes(&writer, "ok\xff\xc3\x28€");
+
+    try std.testing.expectEqualStrings("ok\\u00ff\\u00c3(€", escaped.items);
+}
+
+test "recorder disables cleanly on event assembly failure" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const path = try std.fmt.allocPrint(
+        std.testing.allocator,
+        ".zig-cache/tmp/{s}/failing.cast",
+        .{tmp.sub_path},
+    );
+    defer std.testing.allocator.free(path);
+
+    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var rec = try Recorder.init(failing_allocator.allocator(), path, 80, 24, "/bin/bash");
+    rec.writeOutput("hello");
+    try std.testing.expect(rec.failed);
+    rec.close();
+
+    const content = try std.fs.cwd().readFileAlloc(std.testing.allocator, path, 1024 * 1024);
+    defer std.testing.allocator.free(content);
+    try std.testing.expect(std.mem.endsWith(u8, content, "}\n"));
+    try std.testing.expect(std.mem.indexOf(u8, content, "[") == null);
 }

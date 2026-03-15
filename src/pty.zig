@@ -11,10 +11,10 @@ const vt_handler = @import("vt_handler.zig");
 
 const log = std.log.scoped(.pty);
 
-// Use cImport for proper libc integration
 const c = switch (builtin.os.tag) {
     .macos => @cImport({
         @cInclude("sys/ioctl.h");
+        @cInclude("sys/ioctl_compat.h");
         @cInclude("util.h");
         @cInclude("termios.h");
         @cInclude("unistd.h");
@@ -29,7 +29,6 @@ const c = switch (builtin.os.tag) {
     }),
 };
 
-// Constants for ioctl
 const tiocsctty = c.TIOCSCTTY;
 const tiocswinsz = c.TIOCSWINSZ;
 const tiocgwinsz = c.TIOCGWINSZ;
@@ -41,6 +40,7 @@ pub const Pty = struct {
     master_fd: posix.fd_t,
     slave_fd: posix.fd_t,
     child_pid: ?posix.pid_t = null,
+    session_leader_pid: ?posix.pid_t = null,
     exit_status: ?u32 = null,
     rows: u16,
     cols: u16,
@@ -76,7 +76,6 @@ pub const Pty = struct {
             return error.SetFlagsFailed;
         };
 
-        // Set non-blocking on master
         const fl_flags = posix.fcntl(master_fd, posix.F.GETFL, 0) catch {
             return error.SetFlagsFailed;
         };
@@ -86,7 +85,6 @@ pub const Pty = struct {
             return error.SetFlagsFailed;
         };
 
-        // Enable UTF-8 mode
         var attrs: c.termios = undefined;
         if (c.tcgetattr(master_fd, &attrs) != 0) {
             return error.OpenPtyFailed;
@@ -120,68 +118,75 @@ pub const Pty = struct {
         // Prepare null-terminated argv BEFORE fork to avoid allocator issues in child
         var argv_z: [64:null]?[*:0]const u8 = undefined;
         var argv_bufs: [64][:0]const u8 = undefined;
+        var argv_count: usize = 0;
+        errdefer freeDupedZ(allocator, argv_bufs[0..argv_count]);
 
-        for (argv, 0..) |arg, i| {
-            argv_bufs[i] = allocator.dupeZ(u8, arg) catch return error.ExecFailed;
-            argv_z[i] = argv_bufs[i].ptr;
+        for (argv) |arg| {
+            argv_bufs[argv_count] = allocator.dupeZ(u8, arg) catch return error.ExecFailed;
+            argv_z[argv_count] = argv_bufs[argv_count].ptr;
+            argv_count += 1;
         }
-        argv_z[argv.len] = null;
+        argv_z[argv_count] = null;
 
-        // Prepare null-terminated cwd
         var cwd_z: ?[:0]const u8 = null;
+        errdefer if (cwd_z) |z| allocator.free(z);
         if (cwd) |dir| {
             cwd_z = allocator.dupeZ(u8, dir) catch return error.ExecFailed;
         }
 
-        // Prepare null-terminated extra env entries
         var env_z: [64]?[*:0]const u8 = undefined;
         var env_bufs: [64][:0]const u8 = undefined;
-        const env_count = if (extra_env) |env| blk: {
+        var env_count: usize = 0;
+        errdefer freeDupedZ(allocator, env_bufs[0..env_count]);
+        if (extra_env) |env| {
             if (env.len > 64) return error.ExecFailed;
-            for (env, 0..) |entry, i| {
-                env_bufs[i] = allocator.dupeZ(u8, entry) catch return error.ExecFailed;
-                env_z[i] = env_bufs[i].ptr;
+            for (env) |entry| {
+                env_bufs[env_count] = allocator.dupeZ(u8, entry) catch return error.ExecFailed;
+                env_z[env_count] = env_bufs[env_count].ptr;
+                env_count += 1;
             }
-            break :blk env.len;
-        } else 0;
+        }
 
-        const pid = posix.fork() catch {
-            for (0..argv.len) |i| allocator.free(argv_bufs[i]);
-            for (0..env_count) |i| allocator.free(env_bufs[i]);
-            if (cwd_z) |z| allocator.free(z);
-            return error.ForkFailed;
-        };
+        const pid = posix.fork() catch return error.ForkFailed;
 
         if (pid == 0) {
-            // Child process - no allocator use after this point
-            self.setupChild(&argv_z, argv.len, cwd_z, env_z[0..env_count]) catch |err| {
+            self.setupChild(&argv_z, argv_count, cwd_z, env_z[0..env_count]) catch |err| {
                 log.err("child process setup failed: {}", .{err});
                 posix.exit(1);
             };
             unreachable;
         } else {
-            // Parent process
             self.child_pid = pid;
+            self.session_leader_pid = pid;
 
             // Close slave_fd in parent — matches portable_pty behavior.
             posix.close(self.slave_fd);
             self.slave_fd = -1;
 
-            // Free the duplicated strings in parent (child has its own copy after fork)
-            for (0..argv.len) |i| allocator.free(argv_bufs[i]);
-            for (0..env_count) |i| allocator.free(env_bufs[i]);
+            freeDupedZ(allocator, argv_bufs[0..argv_count]);
+            freeDupedZ(allocator, env_bufs[0..env_count]);
             if (cwd_z) |z| allocator.free(z);
         }
+    }
+
+    inline fn freeDupedZ(allocator: Allocator, values: []const [:0]const u8) void {
+        for (values) |value| allocator.free(value);
     }
 
     fn setupChild(self: *Pty, argv_z: *const [64:null]?[*:0]const u8, argc: usize, cwd_z: ?[:0]const u8, extra_env_z: []const ?[*:0]const u8) !void {
         if (c.setsid() < 0) return error.SetSidFailed;
 
-        // Close ALL inherited fds > 2 except slave_fd to prevent
-        // leaked daemon fds from interfering with the child session.
+        // Close inherited fds > 2 except slave_fd so daemon sockets or xev
+        // dup'd watcher fds cannot leak into the child session.
         {
+            const open_max = c.sysconf(c._SC_OPEN_MAX);
+            const max_fd: c_int = if (open_max > 0 and open_max <= std.math.maxInt(c_int))
+                @intCast(open_max)
+            else
+                1024;
+
             var fd: c_int = 3;
-            while (fd < 256) : (fd += 1) {
+            while (fd < max_fd) : (fd += 1) {
                 if (fd != self.slave_fd) _ = c.close(fd);
             }
         }
@@ -251,7 +256,6 @@ pub const Pty = struct {
         env_buf[env_count] = "COLORTERM=truecolor";
         env_count += 1;
 
-        // Append extra env entries (null-terminated, prepared before fork)
         for (extra_env_z) |entry| {
             env_buf[env_count] = entry;
             env_count += 1;
@@ -276,9 +280,6 @@ pub const Pty = struct {
 
     /// Resize the PTY
     pub fn resize(self: *Pty, rows: u16, cols: u16) !void {
-        self.rows = rows;
-        self.cols = cols;
-
         var ws: winsize = .{
             .ws_row = rows,
             .ws_col = cols,
@@ -286,16 +287,15 @@ pub const Pty = struct {
             .ws_ypixel = 0,
         };
 
-        // Resize master PTY.
         const ret = c.ioctl(self.master_fd, tiocswinsz, @as(?*anyopaque, @ptrCast(&ws)));
         if (ret < 0) return error.IoctlFailed;
 
-        var master_pgrp: c_int = 0;
-        if (c.ioctl(self.master_fd, tiocgpgrp, @as(?*anyopaque, @ptrCast(&master_pgrp))) != 0) {
-            master_pgrp = 0;
-        }
+        self.rows = rows;
+        self.cols = cols;
 
-        // Resize slave PTY so applications reading from stdin see the new size.
+        // Resize the slave separately because many terminal programs query window size from the
+        // stdio side with TIOCGWINSZ. Updating the master keeps the kernel PTY state consistent,
+        // but reopening the slave preserves direct stdin-side size probes such as `stty size`.
         if (self.slave_name_len > 0) {
             var name_z: [129]u8 = [_]u8{0} ** 129;
             @memcpy(name_z[0..self.slave_name_len], self.slave_name[0..self.slave_name_len]);
@@ -307,12 +307,7 @@ pub const Pty = struct {
             }
         }
 
-        if (master_pgrp > 0) {
-            _ = c.kill(-master_pgrp, c.SIGWINCH);
-        } else if (self.child_pid) |pid| {
-            _ = c.kill(-pid, c.SIGWINCH);
-            _ = c.kill(pid, c.SIGWINCH);
-        }
+        self.notifyWindowChange();
     }
 
     /// Read from PTY master
@@ -335,6 +330,9 @@ pub const Pty = struct {
         if (self.waitpidNohang(pid)) {
             log.info("Child {d} exited", .{pid});
             self.child_pid = null;
+            if (!self.sessionStillControlsTty()) {
+                self.session_leader_pid = null;
+            }
             return true;
         }
         return false;
@@ -343,70 +341,221 @@ pub const Pty = struct {
     /// Get exit code from exit status (only valid after hasExited returns true)
     pub fn exitCode(self: *const Pty) ?u8 {
         const status = self.exit_status orelse return null;
-        // Extract exit code: bits 8-15 for normal exit
         if (status & 0x7f == 0) {
             return @intCast((status >> 8) & 0xff);
         }
-        // Killed by signal: return 128 + signal
         const sig: u8 = @intCast(status & 0x7f);
         return sig +| 128;
     }
 
-    /// Kill the child process.
-    /// Safe to call even if the child was already reaped by readThread's
-    /// hasExited() — uses raw waitpid to handle ECHILD gracefully.
+    const SignalOutcome = enum {
+        signaled,
+        not_found,
+        failed,
+    };
+
+    /// Notify the current PTY foreground workload about a window-size change.
+    pub fn notifyWindowChange(self: *Pty) void {
+        _ = self.signalWindowChangeTargets();
+    }
+
+    /// Ask the session process tree to terminate. This is non-blocking so
+    /// daemon request handlers can start teardown without sleeping.
+    pub fn requestTerminate(self: *Pty) void {
+        _ = self.signalSessionTargets(posix.SIG.TERM);
+    }
+
+    /// Escalate a pending shutdown to SIGKILL.
+    pub fn requestKill(self: *Pty) void {
+        _ = self.signalSessionTargets(posix.SIG.KILL);
+    }
+
+    /// Send an arbitrary signal to the live PTY foreground job and session
+    /// leader fallback path.
+    pub fn signal(self: *Pty, sig: u6) !void {
+        switch (self.signalSessionTargets(sig)) {
+            .signaled => {},
+            .not_found => return error.ProcessNotFound,
+            .failed => return error.SignalFailed,
+        }
+    }
+
+    /// Kill the child process and wait for it to reap before closing fds.
+    /// This is a synchronous fallback for direct PTY ownership; daemon-owned
+    /// live sessions use requestTerminate/requestKill on the event loop.
     pub fn kill(self: *Pty) void {
         const pid = self.child_pid orelse return;
 
-        // Try graceful shutdown first
-        posix.kill(pid, posix.SIG.TERM) catch {
-            // Process may already be dead — that's fine
+        if (self.signalSessionTargets(posix.SIG.TERM) == .not_found) {
             self.child_pid = null;
             return;
-        };
-
-        // Check if it exited after SIGTERM
+        }
         std.Thread.sleep(100 * std.time.ns_per_ms);
         if (self.waitpidNohang(pid)) {
             self.child_pid = null;
             return;
         }
 
-        // Force kill
-        posix.kill(pid, posix.SIG.KILL) catch {
-            self.child_pid = null;
-            return;
-        };
+        switch (self.signalSessionTargets(posix.SIG.KILL)) {
+            .not_found => {
+                self.child_pid = null;
+                return;
+            },
+            .failed => return,
+            .signaled => {},
+        }
         self.waitpidBlocking(pid);
         self.child_pid = null;
     }
 
-    /// Non-blocking waitpid that handles ECHILD (already reaped).
+    fn signalSessionTargets(self: *Pty, sig: u6) SignalOutcome {
+        const session_pgrp = self.sessionProcessGroup();
+        const child_pid = self.child_pid;
+        const fg_pgrp = self.foregroundProcessGroup();
+        if (session_pgrp == null and child_pid == null and fg_pgrp == null) return .not_found;
+
+        var sent = false;
+        var saw_not_found = false;
+        if (fg_pgrp) |pgrp| {
+            recordSignalOutcome(signalProcessGroup(pgrp, sig), &sent, &saw_not_found);
+        }
+        if (session_pgrp) |pgrp| {
+            if (fg_pgrp == null or fg_pgrp.? != pgrp) {
+                recordSignalOutcome(signalProcessGroup(pgrp, sig), &sent, &saw_not_found);
+            }
+        }
+        if (child_pid) |pid| {
+            recordSignalOutcome(signalProcess(pid, sig), &sent, &saw_not_found);
+        }
+
+        if (sent) return .signaled;
+        if (saw_not_found) return .not_found;
+        return .failed;
+    }
+
+    fn signalWindowChangeTargets(self: *Pty) SignalOutcome {
+        const fg_pgrp = self.foregroundProcessGroup();
+        const session_pgrp = self.sessionProcessGroup();
+        const child_pid = self.child_pid;
+        if (fg_pgrp == null and session_pgrp == null and child_pid == null) return .not_found;
+
+        var sent = false;
+        var saw_not_found = false;
+        if (fg_pgrp) |pgrp| {
+            recordSignalOutcome(signalProcessGroup(pgrp, posix.SIG.WINCH), &sent, &saw_not_found);
+        }
+        if (session_pgrp) |pgrp| {
+            if (fg_pgrp == null or fg_pgrp.? != pgrp) {
+                recordSignalOutcome(signalProcessGroup(pgrp, posix.SIG.WINCH), &sent, &saw_not_found);
+            }
+        }
+        if (child_pid) |pid| {
+            recordSignalOutcome(signalProcess(pid, posix.SIG.WINCH), &sent, &saw_not_found);
+        }
+
+        if (sent) return .signaled;
+        if (saw_not_found) return .not_found;
+        return .failed;
+    }
+
+    fn sessionProcessGroup(self: *Pty) ?posix.pid_t {
+        const leader_pid = self.session_leader_pid orelse return null;
+        if (self.child_pid != null or self.sessionStillControlsTty()) {
+            return leader_pid;
+        }
+        self.session_leader_pid = null;
+        return null;
+    }
+
+    fn sessionStillControlsTty(self: *const Pty) bool {
+        const leader_pid = self.session_leader_pid orelse return false;
+        return self.controllingSessionId() == leader_pid;
+    }
+
+    fn controllingSessionId(self: *const Pty) ?posix.pid_t {
+        if (self.master_fd < 0) return null;
+        if (!@hasDecl(c, "TIOCGSID")) return null;
+
+        var sid: c_int = 0;
+        if (c.ioctl(self.master_fd, c.TIOCGSID, @as(?*anyopaque, @ptrCast(&sid))) != 0) {
+            return null;
+        }
+        if (sid <= 0) return null;
+        return sid;
+    }
+
+    fn foregroundProcessGroup(self: *const Pty) ?posix.pid_t {
+        var master_pgrp: c_int = 0;
+        if (self.master_fd < 0) return null;
+        if (c.ioctl(self.master_fd, tiocgpgrp, @as(?*anyopaque, @ptrCast(&master_pgrp))) != 0) {
+            return null;
+        }
+        if (master_pgrp <= 0) return null;
+        return master_pgrp;
+    }
+
+    fn signalProcessGroup(pgrp: posix.pid_t, sig: u6) SignalOutcome {
+        posix.kill(-pgrp, sig) catch |err| return switch (err) {
+            error.ProcessNotFound => .not_found,
+            else => .failed,
+        };
+        return .signaled;
+    }
+
+    fn signalProcess(pid: posix.pid_t, sig: u6) SignalOutcome {
+        posix.kill(pid, sig) catch |err| return switch (err) {
+            error.ProcessNotFound => .not_found,
+            else => .failed,
+        };
+        return .signaled;
+    }
+
+    fn recordSignalOutcome(outcome: SignalOutcome, sent: *bool, saw_not_found: *bool) void {
+        switch (outcome) {
+            .signaled => sent.* = true,
+            .not_found => saw_not_found.* = true,
+            .failed => {},
+        }
+    }
+
+    /// Non-blocking waitpid that handles EINTR/ECHILD correctly.
     /// Returns true if child exited (or was already reaped).
     fn waitpidNohang(self: *Pty, pid: posix.pid_t) bool {
         var status: c_int = undefined;
-        const rc = std.c.waitpid(pid, &status, std.c.W.NOHANG);
-        if (rc > 0) {
-            self.exit_status = @bitCast(status);
-            return true;
+        while (true) {
+            const rc = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+            switch (posix.errno(rc)) {
+                .SUCCESS => {
+                    if (rc == 0) return false;
+                    self.exit_status = @bitCast(status);
+                    return true;
+                },
+                .INTR => continue,
+                .CHILD => return true,
+                else => return false,
+            }
         }
-        if (rc < 0) return true; // ECHILD — already reaped
-        return false; // rc == 0 — still running
     }
 
-    /// Blocking waitpid that handles ECHILD (already reaped).
+    /// Blocking waitpid that handles EINTR/ECHILD correctly.
     fn waitpidBlocking(self: *Pty, pid: posix.pid_t) void {
         var status: c_int = undefined;
-        const rc = std.c.waitpid(pid, &status, 0);
-        if (rc > 0) {
-            self.exit_status = @bitCast(status);
+        while (true) {
+            const rc = std.c.waitpid(pid, &status, 0);
+            switch (posix.errno(rc)) {
+                .SUCCESS => {
+                    self.exit_status = @bitCast(status);
+                    return;
+                },
+                .INTR => continue,
+                .CHILD => return,
+                else => return,
+            }
         }
-        // rc < 0 (ECHILD) means already reaped — that's fine
     }
 
-    /// Close the PTY
-    pub fn close(self: *Pty) void {
-        self.kill();
+    /// Abandon PTY fds without waiting for the child to exit.
+    pub fn abandonFds(self: *Pty) void {
         if (self.master_fd >= 0) {
             posix.close(self.master_fd);
             self.master_fd = -1;
@@ -415,6 +564,19 @@ pub const Pty = struct {
             posix.close(self.slave_fd);
             self.slave_fd = -1;
         }
+        self.session_leader_pid = null;
+    }
+
+    /// Abandon PTY ownership without waiting for the child to exit.
+    pub fn abandon(self: *Pty) void {
+        self.abandonFds();
+        self.child_pid = null;
+    }
+
+    /// Close the PTY
+    pub fn close(self: *Pty) void {
+        self.kill();
+        self.abandon();
     }
 
     /// Set non-blocking mode on master fd
@@ -466,6 +628,23 @@ test "pty in-band size report reaches child" {
     }
 
     try std.testing.expect(std.mem.indexOf(u8, output.items, report) != null);
+}
+
+test "reaped child clears stale session leader fallback" {
+    const allocator = std.testing.allocator;
+
+    var pty = try Pty.open(24, 80);
+    defer pty.abandon();
+
+    try pty.spawn(allocator, &[_][]const u8{ "/bin/sh", "-c", "exit 0" }, null, null);
+
+    const deadline = std.time.milliTimestamp() + 2000;
+    while (!pty.hasExited() and std.time.milliTimestamp() < deadline) {
+        std.Thread.sleep(10 * std.time.ns_per_ms);
+    }
+
+    try std.testing.expectEqual(@as(?posix.pid_t, null), pty.child_pid);
+    try std.testing.expectEqual(@as(?posix.pid_t, null), pty.session_leader_pid);
 }
 
 test "vt in-band size report on enable" {

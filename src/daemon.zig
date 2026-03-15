@@ -10,6 +10,7 @@ const Session = session_mod.Session;
 const protocol = @import("protocol.zig");
 const screen_export = @import("export.zig");
 const input = @import("input.zig");
+const xev = @import("xev_api.zig");
 const mvzr = @import("mvzr");
 const log = std.log.scoped(.daemon);
 
@@ -19,50 +20,198 @@ pub const Daemon = struct {
     socket_path: []const u8,
     pid_path: []const u8,
     server_fd: ?posix.socket_t = null,
+    listener: ?xev.TCP = null,
+    loop: xev.Loop,
+    housekeeping_timer: xev.Timer,
+    accept_completion: xev.Completion = .{},
+    housekeeping_completion: xev.Completion = .{},
+
+    // Owned by the daemon event loop thread. A connection lives in this list
+    // from acceptCallback() until closeConnection(). Pending waits only borrow
+    // a connection pointer, so closeConnection() must remove those waiters
+    // before destroying the connection.
+    connections: std.array_list.Managed(*ClientConnection),
+
+    // Owned by the daemon event loop thread. Each watcher owns one in-flight
+    // PTY read against a live Session and keeps that Session allocation alive
+    // after detach until the final EOF/error callback marks it for destroy.
+    pty_watchers: std.array_list.Managed(*PtyWatcher),
+
+    // Owned by the daemon. Waiters are detached eagerly when their connection
+    // closes, when the target session disappears, or when the wait resolves.
+    // They resolve the session lazily by id instead of storing a session
+    // pointer, so session teardown never depends on waiter lifetime.
+    waiters: std.array_list.Managed(*PendingWait),
+
+    // Child pids that outlived PTY ownership and still need waitpid() so the
+    // daemon does not leave zombies behind after EOF/rebind or forced abandon.
+    orphan_children: std.array_list.Managed(posix.pid_t),
+    pending_wait_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    loop_thread_active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    shutdown_requested: bool = false,
     last_activity: i64 = 0,
 
-    const idle_timeout_secs = 300; // 5 minutes
-    const max_request_size = 64 * 1024; // 64 KB
-    const client_read_timeout_ms = 5000;
-    const max_response_bytes = 512 * 1024; // 512 KB
-    const screenshot_chunk_bytes = 64 * 1024;
-    const resize_coalesce_ms = 25;
+    const idle_timeout_secs = 300;
+    const housekeeping_interval_ms = 50;
+    const max_connections = 128;
+    const max_waiters = 128;
+    const max_request_size = 64 * 1024;
+    const max_single_response_line_bytes = 256 * 1024;
+    const screenshot_chunk_bytes = 16 * 1024;
+    const pty_read_buffer_bytes = 4096;
+    const session_close_grace_ms = 1000;
+    const session_abandon_grace_ms = 1000;
+
+    const ConnectionState = enum {
+        reading,
+        waiting,
+        writing,
+    };
+
+    const ClientConnection = struct {
+        // Borrowed back-reference. The daemon owns this struct while it is
+        // present in Daemon.connections.
+        daemon: *Daemon,
+        fd: posix.socket_t,
+        stream: xev.Stream,
+        read_completion: xev.Completion = .{},
+        write_queue: xev.WriteQueue = .{},
+        write_request: xev.WriteRequest = undefined,
+        request_buf: [max_request_size]u8 = undefined,
+        request_len: usize = 0,
+        response_buf: ?[]const u8 = null,
+        response_buf_owned: bool = false,
+        emergency_response_buf: [160]u8 = undefined,
+        state: ConnectionState = .reading,
+
+        // closeConnection() is the only destruction path. Read callbacks may
+        // close eagerly when libxev has already handed control back to bootty.
+        // Write callbacks instead mark pending_close and let housekeeping tear
+        // the connection down after the callback returns to libxev.
+        pending_close: bool = false,
+
+        fn emergencyResponse(self: *ClientConnection) ?[]const u8 {
+            const response: protocol.Response = .{
+                .id = "unknown",
+                .success = false,
+                .@"error" = .{
+                    .code = .internal,
+                    .message = "Failed to build response buffer",
+                },
+            };
+
+            var writer: std.Io.Writer = .fixed(&self.emergency_response_buf);
+            writer.print("{f}\n", .{std.json.fmt(response, .{})}) catch return null;
+            return writer.buffered();
+        }
+    };
+
+    const PtyWatcher = struct {
+        // Borrowed back-reference. The daemon owns this watcher while it is in
+        // Daemon.pty_watchers. The watcher keeps its Session allocation alive
+        // after the SessionManager detaches that session from lookup maps.
+        daemon: *Daemon,
+        session: *Session,
+        stream: xev.Stream,
+        read_completion: xev.Completion = .{},
+        read_buf: [pty_read_buffer_bytes]u8 = undefined,
+        closing: bool = false,
+        read_finished: bool = false,
+        force_kill_sent: bool = false,
+        close_deadline_ms: i64 = 0,
+        read_disarming: bool = false,
+        abandon_on_destroy: bool = false,
+        pending_destroy: bool = false,
+    };
+
+    const PendingWait = struct {
+        // Borrowed connection pointer. The daemon removes all waits for a
+        // connection before freeing it, so this never outlives the connection.
+        connection: *ClientConnection,
+
+        // Owned copies of request data. Session identity is stored as the
+        // concrete session id chosen at registration time, so waits do not
+        // drift when last_session changes and teardown never depends on a
+        // live Session pointer.
+        id: []u8,
+        session: []u8,
+        pattern: []u8,
+        row: ?u16,
+        regex: ?mvzr.Regex,
+        start_time_ms: i64,
+        deadline_ms: i64,
+
+        fn deinit(self: *PendingWait, allocator: Allocator) void {
+            allocator.free(self.id);
+            allocator.free(self.session);
+            allocator.free(self.pattern);
+        }
+    };
 
     pub fn init(allocator: Allocator) !Daemon {
+        try xev.initBackend();
+
         const socket_path = try getSocketPath(allocator);
         errdefer allocator.free(socket_path);
         const pid_path = try getPidPath(allocator);
+        errdefer allocator.free(pid_path);
+
+        var loop = try xev.Loop.init(.{});
+        errdefer loop.deinit();
+        const housekeeping_timer = try xev.Timer.init();
 
         return .{
             .allocator = allocator,
             .sessions = SessionManager.init(allocator),
             .socket_path = socket_path,
             .pid_path = pid_path,
+            .loop = loop,
+            .housekeeping_timer = housekeeping_timer,
+            .connections = std.array_list.Managed(*ClientConnection).init(allocator),
+            .pty_watchers = std.array_list.Managed(*PtyWatcher).init(allocator),
+            .waiters = std.array_list.Managed(*PendingWait).init(allocator),
+            .orphan_children = std.array_list.Managed(posix.pid_t).init(allocator),
             .last_activity = std.time.timestamp(),
         };
     }
 
     pub fn deinit(self: *Daemon) void {
         self.stop();
+        self.cleanupWaiters();
+        self.cleanupConnections();
+        self.cleanupPtyWatchers();
+        self.launchDetachedOrphanReaper();
+        self.connections.deinit();
+        self.pty_watchers.deinit();
+        self.waiters.deinit();
+        self.orphan_children.deinit();
+        self.housekeeping_timer.deinit();
+        self.loop.deinit();
         self.sessions.deinit();
         self.allocator.free(self.socket_path);
         self.allocator.free(self.pid_path);
     }
 
+    pub fn pendingWaitCount(self: *const Daemon) u32 {
+        return self.pending_wait_count.load(.seq_cst);
+    }
+
     /// Start the daemon server
     pub fn start(self: *Daemon) !void {
-        // Remove stale socket if exists
         std.fs.cwd().deleteFile(self.socket_path) catch |err| {
             if (err != error.FileNotFound)
                 log.warn("Failed to remove stale socket: {}", .{err});
         };
 
-        // Create socket
-        const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
+        // Create a non-blocking listener so libxev can drive accepts.
+        const fd = try posix.socket(
+            posix.AF.UNIX,
+            posix.SOCK.STREAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC,
+            0,
+        );
         errdefer posix.close(fd);
 
-        // Bind to socket path
         var addr: posix.sockaddr.un = .{ .path = undefined };
         if (self.socket_path.len >= addr.path.len) return error.SocketPathTooLong;
         @memcpy(addr.path[0..self.socket_path.len], self.socket_path);
@@ -72,165 +221,729 @@ pub const Daemon = struct {
         try posix.listen(fd, 10);
 
         self.server_fd = fd;
+        self.listener = xev.TCP.initFd(fd);
         self.running.store(true, .seq_cst);
 
-        // Write PID file
         try self.writePidFile();
 
         std.log.info("Daemon listening on {s}", .{self.socket_path});
     }
 
-    /// Main server loop
+    /// Main server loop.
     pub fn run(self: *Daemon) !void {
-        const fd = self.server_fd orelse return error.NotStarted;
+        _ = self.server_fd orelse return error.NotStarted;
 
-        // Set non-blocking for timeout handling
-        const flags = try posix.fcntl(fd, posix.F.GETFL, 0);
-        const nonblock: u32 = @bitCast(posix.O{ .NONBLOCK = true });
-        _ = try posix.fcntl(fd, posix.F.SETFL, flags | @as(usize, nonblock));
+        self.loop_thread_active.store(true, .seq_cst);
+        defer self.loop_thread_active.store(false, .seq_cst);
 
-        while (self.running.load(.seq_cst)) {
-            // Check idle timeout
-            if (self.sessions.count() == 0) {
-                const now = std.time.timestamp();
-                if (now - self.last_activity > idle_timeout_secs) {
-                    std.log.info("Idle timeout, shutting down", .{});
-                    break;
-                }
-            }
+        try self.armAccept();
+        try self.armHousekeepingTimer();
+        try self.loop.run(.until_done);
 
-            // Clean up dead sessions (log when sessions are cleaned)
-            const count_before = self.sessions.count();
-            self.sessions.cleanupDead();
-            const count_after = self.sessions.count();
-            if (count_before != count_after) {
-                std.log.info("Cleaned up {} dead sessions", .{count_before - count_after});
-            }
-
-            // Accept connection (non-blocking)
-            var client_addr: posix.sockaddr.un = undefined;
-            var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.un);
-
-            const client_fd = posix.accept(fd, @ptrCast(&client_addr), &addr_len, 0) catch |err| {
-                if (err == error.WouldBlock) {
-                    // No pending connections, sleep briefly
-                    std.Thread.sleep(10 * std.time.ns_per_ms);
-                    continue;
-                }
-                return err;
-            };
-
-            self.last_activity = std.time.timestamp();
-
-            // Make client socket blocking for simpler handling
-            const client_flags = posix.fcntl(client_fd, posix.F.GETFL, 0) catch {
-                posix.close(client_fd);
-                continue;
-            };
-            var client_fl_o: posix.O = @bitCast(@as(u32, @intCast(client_flags)));
-            client_fl_o.NONBLOCK = false;
-            _ = posix.fcntl(client_fd, posix.F.SETFL, @as(u32, @bitCast(client_fl_o))) catch {
-                posix.close(client_fd);
-                continue;
-            };
-
-            self.handleClient(client_fd) catch |err| {
-                std.log.err("Client error: {}", .{err});
-            };
-            posix.close(client_fd);
-        }
+        // Once the loop stops, no further xev callbacks can touch connection or
+        // waiter state. Tear them down here so explicit shutdown closes active
+        // clients and sessions promptly instead of waiting for outer cleanup.
+        self.cleanupWaiters();
+        self.cleanupConnections();
+        self.closeListener();
+        self.cleanupRuntimeFiles();
+        self.cleanupPtyWatchers();
+        self.reapOrphanChildren();
+        self.sessions.closeAll();
+        self.launchDetachedOrphanReaper();
     }
 
-    /// Handle a single client connection.
-    fn handleClient(self: *Daemon, fd: posix.socket_t) !void {
-        var buf: [max_request_size]u8 = undefined;
-        const line = try self.readClientLine(fd, &buf);
-        if (line.len == 0) return;
+    fn armAccept(self: *Daemon) !void {
+        const listener = self.listener orelse return error.NotStarted;
+        listener.accept(&self.loop, &self.accept_completion, Daemon, self, acceptCallback);
+    }
 
-        var response = self.handleRequest(line);
-        defer self.freeResponse(&response);
-
-        if (response.result) |result| {
-            switch (result) {
-                .screenshot => |screenshot| {
-                    if (screenshot.content.len > max_response_bytes) {
-                        try self.sendScreenshotStream(fd, response.id, screenshot);
-                        return;
-                    }
-                },
-                else => {},
+    fn acceptCallback(
+        self_opt: ?*Daemon,
+        loop: *xev.Loop,
+        _: *xev.Completion,
+        result: xev.AcceptError!xev.TCP,
+    ) xev.CallbackAction {
+        const self = self_opt orelse return .disarm;
+        defer {
+            if (self.listener != null and self.running.load(.seq_cst)) {
+                self.armAccept() catch |err| {
+                    log.err("Failed to re-arm accept: {}", .{err});
+                    self.running.store(false, .seq_cst);
+                    loop.stop();
+                };
             }
         }
 
-        try self.sendResponse(fd, response);
-    }
-
-    /// Read a single JSON request line from the client into the provided buffer.
-    fn readClientLine(self: *Daemon, fd: posix.socket_t, buf: *[max_request_size]u8) ![]const u8 {
-        var total: usize = 0;
-        const deadline = std.time.milliTimestamp() + client_read_timeout_ms;
-        var poll_fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
-
-        while (total < buf.len) {
-            const now = std.time.milliTimestamp();
-            if (now >= deadline) {
-                try self.sendErrorResponse(fd, "unknown", .timeout, "Request timeout");
-                return error.ClientTimeout;
-            }
-            const remaining_ms: i32 = @intCast(@max(@as(i64, 1), deadline - now));
-            const ready = try posix.poll(poll_fds[0..], remaining_ms);
-            if (ready == 0) continue;
-            const n = try posix.read(fd, buf[total..]);
-            if (n == 0) break;
-            total += n;
-            if (std.mem.indexOfScalar(u8, buf[0..total], '\n')) |_| break;
-        }
-
-        if (total == 0) return "";
-
-        if (std.mem.indexOfScalar(u8, buf[0..total], '\n') == null and total == buf.len) {
-            try self.sendErrorResponse(fd, "unknown", .invalid_input, "Request too large");
-            return error.RequestTooLarge;
-        }
-
-        const line_end = std.mem.indexOfScalar(u8, buf[0..total], '\n') orelse total;
-        return buf[0..line_end];
-    }
-
-    fn sendResponse(self: *Daemon, fd: posix.socket_t, response: protocol.Response) !void {
-        const response_json = protocol.serialize(self.allocator, response) catch |err| {
-            std.log.err("Failed to serialize response: {}", .{err});
-            return err;
+        const client_tcp = result catch |err| {
+            if (!xev.isTransientIoError(err)) log.err("Accept error: {}", .{err});
+            return .disarm;
         };
-        defer self.allocator.free(response_json);
 
-        try writeAll(fd, response_json);
-        try writeAll(fd, "\n");
+        const client_fd = if (@hasField(@TypeOf(client_tcp), "fd"))
+            client_tcp.fd
+        else
+            client_tcp.fd();
+        self.last_activity = std.time.timestamp();
+
+        const connection = self.createConnection(client_fd) catch |err| {
+            log.err("Failed to allocate connection: {}", .{err});
+            posix.close(client_fd);
+            return .disarm;
+        };
+        self.startClientRead(loop, connection);
+        return .disarm;
     }
 
-    fn writeAll(fd: posix.socket_t, data: []const u8) !void {
-        var written: usize = 0;
-        while (written < data.len) {
-            written += try posix.write(fd, data[written..]);
+    fn startClientRead(self: *Daemon, loop: *xev.Loop, connection: *ClientConnection) void {
+        _ = self;
+        connection.stream.read(
+            loop,
+            &connection.read_completion,
+            .{ .slice = connection.request_buf[connection.request_len..] },
+            ClientConnection,
+            connection,
+            clientReadCallback,
+        );
+    }
+
+    fn clientReadCallback(
+        connection_opt: ?*ClientConnection,
+        loop: *xev.Loop,
+        _: *xev.Completion,
+        _: xev.Stream,
+        _: xev.ReadBuffer,
+        result: xev.ReadError!usize,
+    ) xev.CallbackAction {
+        const connection = connection_opt orelse return .disarm;
+        const self = connection.daemon;
+
+        const index = self.findConnectionIndex(connection) orelse return .disarm;
+        const n = result catch |err| {
+            if (xev.isTransientIoError(err)) {
+                self.startClientRead(loop, connection);
+                return .disarm;
+            }
+            self.closeConnection(index);
+            return .disarm;
+        };
+        if (n == 0) {
+            self.closeConnection(index);
+            return .disarm;
+        }
+
+        self.last_activity = std.time.timestamp();
+        connection.request_len += n;
+        self.handleConnectionRead(loop, index);
+        return .disarm;
+    }
+
+    fn handleConnectionRead(self: *Daemon, loop: *xev.Loop, index: usize) void {
+        const connection = self.connections.items[index];
+        const buffer = connection.request_buf[0..connection.request_len];
+        const line_end = std.mem.indexOfScalar(u8, buffer, '\n');
+
+        if (line_end == null) {
+            if (connection.request_len >= connection.request_buf.len) {
+                self.enqueueErrorResponse(connection, "unknown", .invalid_input, "Request too large");
+            } else {
+                self.startClientRead(loop, connection);
+            }
+            return;
+        }
+
+        self.handleRequestLine(connection, buffer[0..line_end.?]);
+    }
+
+    fn handleRequestLine(self: *Daemon, connection: *ClientConnection, line: []const u8) void {
+        var parsed = protocol.parseRequest(self.allocator, line) catch {
+            self.enqueueErrorResponse(connection, "unknown", .invalid_input, "Invalid JSON request");
+            return;
+        };
+        defer parsed.deinit();
+
+        const request = parsed.value;
+        if (self.shutdown_requested and request.command != .shutdown) {
+            self.enqueueErrorResponse(connection, request.id, .internal, "Daemon is shutting down");
+            return;
+        }
+
+        switch (request.command) {
+            .wait => |params| {
+                self.registerWait(connection, request.id, params);
+                return;
+            },
+            else => {
+                var response = self.dispatchCommand(request.id, request.command);
+                defer self.freeResponse(&response);
+                self.enqueueResponse(connection, response);
+            },
         }
     }
 
-    fn sendErrorResponse(
+    fn armHousekeepingTimer(self: *Daemon) !void {
+        self.housekeeping_timer.run(
+            &self.loop,
+            &self.housekeeping_completion,
+            housekeeping_interval_ms,
+            Daemon,
+            self,
+            housekeepingCallback,
+        );
+    }
+
+    fn housekeepingCallback(
+        self_opt: ?*Daemon,
+        loop: *xev.Loop,
+        _: *xev.Completion,
+        result: xev.Timer.RunError!void,
+    ) xev.CallbackAction {
+        const self = self_opt orelse return .disarm;
+        _ = result catch |err| {
+            log.err("Housekeeping timer error: {}", .{err});
+            self.running.store(false, .seq_cst);
+            loop.stop();
+            return .disarm;
+        };
+
+        if (!self.running.load(.seq_cst)) {
+            loop.stop();
+            return .disarm;
+        }
+
+        self.closePendingConnections();
+        self.progressClosingPtyWatchers();
+        self.cleanupPendingPtyWatchers();
+        self.reapOrphanChildren();
+        if (!self.shutdown_requested) {
+            self.processPendingWaiters();
+        }
+
+        if (self.shutdown_requested) {
+            if (self.sessions.count() == 0 and !self.hasBlockingPtyWatchers()) {
+                self.running.store(false, .seq_cst);
+                loop.stop();
+                return .disarm;
+            }
+        } else if (self.shouldIdleShutdown()) {
+            self.running.store(false, .seq_cst);
+            loop.stop();
+            return .disarm;
+        }
+
+        self.armHousekeepingTimer() catch |err| {
+            log.err("Failed to re-arm housekeeping timer: {}", .{err});
+            self.running.store(false, .seq_cst);
+            loop.stop();
+        };
+        return .disarm;
+    }
+
+    fn closePendingConnections(self: *Daemon) void {
+        var index: usize = 0;
+        while (index < self.connections.items.len) {
+            if (self.connections.items[index].pending_close) {
+                self.closeConnection(index);
+                continue;
+            }
+            index += 1;
+        }
+    }
+
+    fn shouldIdleShutdown(self: *Daemon) bool {
+        if (self.sessions.count() != 0) return false;
+        if (self.connections.items.len != 0) return false;
+        if (self.hasBlockingPtyWatchers()) return false;
+        if (self.waiters.items.len != 0) return false;
+        return std.time.timestamp() - self.last_activity > idle_timeout_secs;
+    }
+
+    fn hasBlockingPtyWatchers(self: *const Daemon) bool {
+        for (self.pty_watchers.items) |watcher| {
+            if (!watcher.abandon_on_destroy and !watcher.pending_destroy) return true;
+        }
+        return false;
+    }
+
+    fn rememberOrphanChild(self: *Daemon, pid: ?posix.pid_t) void {
+        const orphan_pid = pid orelse return;
+        for (self.orphan_children.items) |existing| {
+            if (existing == orphan_pid) return;
+        }
+        self.orphan_children.append(orphan_pid) catch {
+            if (!launchDetachedReaperForPid(orphan_pid)) {
+                log.warn("failed to track orphan child {d}; reaping synchronously", .{orphan_pid});
+                waitForChildExit(orphan_pid);
+            }
+            return;
+        };
+    }
+
+    fn reapOrphanChildren(self: *Daemon) void {
+        var index: usize = 0;
+        while (index < self.orphan_children.items.len) {
+            switch (reapChildNoHang(self.orphan_children.items[index])) {
+                .running, .failed => index += 1,
+                .reaped => _ = self.orphan_children.swapRemove(index),
+            }
+        }
+    }
+
+    const ReapStatus = enum {
+        running,
+        reaped,
+        failed,
+    };
+
+    const DetachedOrphanReaper = struct {
+        pids: []posix.pid_t,
+
+        fn run(ctx: *DetachedOrphanReaper) void {
+            defer std.heap.c_allocator.free(ctx.pids);
+            defer std.heap.c_allocator.destroy(ctx);
+
+            for (ctx.pids) |pid| {
+                waitForChildExit(pid);
+            }
+        }
+    };
+
+    fn reapChildNoHang(pid: posix.pid_t) ReapStatus {
+        var status: c_int = undefined;
+        while (true) {
+            const rc = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+            switch (posix.errno(rc)) {
+                .SUCCESS => return if (rc == 0) .running else .reaped,
+                .INTR => continue,
+                .CHILD => return .reaped,
+                else => return .failed,
+            }
+        }
+    }
+
+    fn waitForChildExit(pid: posix.pid_t) void {
+        var status: c_int = undefined;
+        while (true) {
+            const rc = std.c.waitpid(pid, &status, 0);
+            switch (posix.errno(rc)) {
+                .SUCCESS, .CHILD => return,
+                .INTR => continue,
+                else => return,
+            }
+        }
+    }
+
+    fn launchDetachedOrphanReaper(self: *Daemon) void {
+        if (self.orphan_children.items.len == 0) return;
+
+        const pids = std.heap.c_allocator.alloc(posix.pid_t, self.orphan_children.items.len) catch {
+            for (self.orphan_children.items) |pid| waitForChildExit(pid);
+            self.orphan_children.clearRetainingCapacity();
+            return;
+        };
+        @memcpy(pids, self.orphan_children.items);
+        self.orphan_children.clearRetainingCapacity();
+
+        if (!launchDetachedReaperForPids(pids)) {
+            for (pids) |pid| waitForChildExit(pid);
+            std.heap.c_allocator.free(pids);
+        }
+    }
+
+    fn launchDetachedReaperForPid(pid: posix.pid_t) bool {
+        const pids = std.heap.c_allocator.alloc(posix.pid_t, 1) catch {
+            log.warn("failed to allocate detached orphan reaper state for child {d}", .{pid});
+            return false;
+        };
+        pids[0] = pid;
+        if (launchDetachedReaperForPids(pids)) return true;
+        std.heap.c_allocator.free(pids);
+        return false;
+    }
+
+    fn launchDetachedReaperForPids(pids: []posix.pid_t) bool {
+        const ctx = std.heap.c_allocator.create(DetachedOrphanReaper) catch {
+            log.warn("failed to allocate detached orphan reaper context for {d} child(ren)", .{pids.len});
+            return false;
+        };
+        ctx.* = .{ .pids = pids };
+
+        const thread = std.Thread.spawn(.{}, DetachedOrphanReaper.run, .{ctx}) catch |err| {
+            log.warn("failed to spawn detached orphan reaper: {}", .{err});
+            std.heap.c_allocator.destroy(ctx);
+            return false;
+        };
+        thread.detach();
+        return true;
+    }
+
+    fn createConnection(self: *Daemon, fd: posix.socket_t) !*ClientConnection {
+        if (self.connections.items.len >= max_connections) return error.TooManyConnections;
+
+        const connection = try self.allocator.create(ClientConnection);
+        errdefer self.allocator.destroy(connection);
+
+        connection.* = .{
+            .daemon = self,
+            .fd = fd,
+            .stream = xev.Stream.initFd(fd),
+        };
+        try self.connections.append(connection);
+        return connection;
+    }
+
+    fn findConnectionIndex(self: *Daemon, connection: *ClientConnection) ?usize {
+        for (self.connections.items, 0..) |candidate, index| {
+            if (candidate == connection) return index;
+        }
+        return null;
+    }
+
+    fn startPtyWatcher(self: *Daemon, session: *Session) !void {
+        const watcher = try self.allocator.create(PtyWatcher);
+        errdefer self.allocator.destroy(watcher);
+
+        watcher.* = .{
+            .daemon = self,
+            .session = session,
+            .stream = xev.Stream.initFd(session.pty.master_fd),
+        };
+        session.watcher_owned = true;
+        errdefer session.watcher_owned = false;
+        try self.pty_watchers.append(watcher);
+        self.armPtyRead(watcher);
+    }
+
+    fn armPtyRead(self: *Daemon, watcher: *PtyWatcher) void {
+        watcher.stream.read(
+            &self.loop,
+            &watcher.read_completion,
+            .{ .slice = &watcher.read_buf },
+            PtyWatcher,
+            watcher,
+            ptyReadCallback,
+        );
+    }
+
+    fn ptyReadCallback(
+        watcher_opt: ?*PtyWatcher,
+        _: *xev.Loop,
+        _: *xev.Completion,
+        _: xev.Stream,
+        _: xev.ReadBuffer,
+        result: xev.ReadError!usize,
+    ) xev.CallbackAction {
+        const watcher = watcher_opt orelse return .disarm;
+        watcher.daemon.handlePtyRead(watcher, result);
+        return .disarm;
+    }
+
+    fn handlePtyRead(self: *Daemon, watcher: *PtyWatcher, result: xev.ReadError!usize) void {
+        const tearing_down = watcher.read_disarming or watcher.abandon_on_destroy;
+        const n = result catch |err| {
+            if (err == error.EOF) {
+                self.finishPtyWatcherRead(watcher);
+                return;
+            }
+            if (xev.isTransientIoError(err)) {
+                if (tearing_down) {
+                    self.finishPtyWatcherRead(watcher);
+                } else {
+                    self.armPtyRead(watcher);
+                }
+                return;
+            }
+            log.warn("PTY read error: {}", .{err});
+            self.finishPtyWatcherRead(watcher);
+            return;
+        };
+        if (n == 0) {
+            self.finishPtyWatcherRead(watcher);
+            return;
+        }
+
+        self.last_activity = std.time.timestamp();
+        watcher.session.processPtyBytes(watcher.read_buf[0..n]);
+        if (!self.shutdown_requested and !tearing_down) {
+            self.processPendingWaitersForSession(watcher.session);
+        }
+        if (tearing_down) {
+            self.finishPtyWatcherRead(watcher);
+            return;
+        }
+        self.armPtyRead(watcher);
+    }
+
+    fn finishPtyWatcherRead(self: *Daemon, watcher: *PtyWatcher) void {
+        watcher.read_finished = true;
+        if (watcher.session.recorder) |*rec| {
+            rec.flush();
+        }
+        self.detachSessionForWatcher(watcher);
+        watcher.pending_destroy = true;
+    }
+
+    fn detachSessionForWatcher(self: *Daemon, watcher: *PtyWatcher) void {
+        if (self.sessions.detachIfPresent(watcher.session) and !self.shutdown_requested) {
+            self.processPendingWaiters();
+        }
+    }
+
+    fn requestSessionClose(self: *Daemon, session: *Session) void {
+        if (self.findPtyWatcherIndex(session)) |index| {
+            const watcher = self.pty_watchers.items[index];
+            if (!watcher.closing) {
+                watcher.closing = true;
+                watcher.close_deadline_ms = std.time.milliTimestamp() + session_close_grace_ms;
+                watcher.session.pty.requestTerminate();
+            }
+            return;
+        }
+        session.deinit();
+        self.allocator.destroy(session);
+    }
+
+    fn requestShutdownOfSessions(self: *Daemon) void {
+        for (self.pty_watchers.items) |watcher| {
+            self.requestSessionClose(watcher.session);
+        }
+    }
+
+    fn processPendingWaitersForSession(self: *Daemon, session: *const Session) void {
+        var index: usize = 0;
+        while (index < self.waiters.items.len) {
+            if (!waiterTargetsSession(self.waiters.items[index], session)) {
+                index += 1;
+                continue;
+            }
+            if (self.tryResolveWaiter(index)) continue;
+            index += 1;
+        }
+    }
+
+    fn waiterTargetsSession(waiter: *const PendingWait, session: *const Session) bool {
+        const target = session_mod.SessionId.fromString(waiter.session) orelse return false;
+        return target.eql(session.id);
+    }
+
+    fn findPtyWatcherIndex(self: *Daemon, session: *Session) ?usize {
+        for (self.pty_watchers.items, 0..) |watcher, index| {
+            if (watcher.session == session) return index;
+        }
+        return null;
+    }
+
+    fn progressClosingPtyWatchers(self: *Daemon) void {
+        const now_ms = std.time.milliTimestamp();
+        for (self.pty_watchers.items) |watcher| {
+            if (watcher.pending_destroy) continue;
+            if (watcher.read_disarming) {
+                if (watcher.read_completion.state() != .dead) continue;
+                log.warn("abandoning stuck PTY after kill grace", .{});
+                self.detachSessionForWatcher(watcher);
+                watcher.abandon_on_destroy = true;
+                watcher.read_finished = true;
+                watcher.session.pty.abandonFds();
+                watcher.pending_destroy = true;
+                continue;
+            }
+            if (watcher.abandon_on_destroy and watcher.read_completion.state() == .dead) {
+                watcher.read_finished = true;
+                watcher.pending_destroy = true;
+                continue;
+            }
+            if (watcher.read_finished) {
+                self.detachSessionForWatcher(watcher);
+                watcher.pending_destroy = true;
+                continue;
+            }
+            if (!watcher.closing or now_ms < watcher.close_deadline_ms) continue;
+            if (!watcher.force_kill_sent) {
+                watcher.session.pty.requestKill();
+                watcher.force_kill_sent = true;
+                watcher.close_deadline_ms = now_ms + session_abandon_grace_ms;
+                continue;
+            }
+            if (watcher.abandon_on_destroy) continue;
+
+            if (watcher.read_completion.state() != .dead and xev.deleteCompletion(&self.loop, &watcher.read_completion)) {
+                watcher.read_disarming = true;
+                continue;
+            }
+
+            log.warn("abandoning stuck PTY after kill grace", .{});
+            self.detachSessionForWatcher(watcher);
+            watcher.abandon_on_destroy = true;
+            watcher.session.pty.abandonFds();
+            if (watcher.read_completion.state() == .dead) {
+                watcher.read_finished = true;
+                watcher.pending_destroy = true;
+            }
+        }
+    }
+
+    fn cleanupPendingPtyWatchers(self: *Daemon) void {
+        var index: usize = 0;
+        while (index < self.pty_watchers.items.len) {
+            if (self.pty_watchers.items[index].pending_destroy) {
+                self.destroyPtyWatcher(index);
+                continue;
+            }
+            index += 1;
+        }
+    }
+
+    fn cleanupPtyWatchers(self: *Daemon) void {
+        // PTY reads use plain xev.Stream.read operations with no thread-pool
+        // work. Once run()/tick() has returned, libxev documents those
+        // completions as safe to reclaim, so daemon shutdown can tear down any
+        // remaining watchers directly here.
+        while (self.pty_watchers.items.len > 0) {
+            self.destroyPtyWatcher(self.pty_watchers.items.len - 1);
+        }
+    }
+
+    fn destroyPtyWatcher(self: *Daemon, index: usize) void {
+        const watcher = self.pty_watchers.swapRemove(index);
+        const abandon = watcher.abandon_on_destroy or !watcher.session.pty.hasExited();
+
+        _ = self.sessions.detachIfPresent(watcher.session);
+        watcher.session.watcher_owned = false;
+        if (abandon) {
+            self.rememberOrphanChild(watcher.session.pty.child_pid);
+            watcher.session.deinitAbandonPty();
+        } else {
+            watcher.session.deinit();
+        }
+        self.allocator.destroy(watcher.session);
+        self.allocator.destroy(watcher);
+    }
+
+    fn cleanupConnections(self: *Daemon) void {
+        while (self.connections.items.len > 0) {
+            self.closeConnection(self.connections.items.len - 1);
+        }
+    }
+
+    fn closeConnection(self: *Daemon, index: usize) void {
+        const connection = self.connections.swapRemove(index);
+        self.removeWaiterForConnection(connection);
+        std.debug.assert(self.findConnectionIndex(connection) == null);
+        if (connection.response_buf_owned) {
+            if (connection.response_buf) |response_buf| self.allocator.free(response_buf);
+        }
+        posix.close(connection.fd);
+        self.allocator.destroy(connection);
+    }
+
+    fn enqueueErrorResponse(
         self: *Daemon,
-        fd: posix.socket_t,
+        connection: *ClientConnection,
         id: []const u8,
         code: protocol.ErrorCode,
         message: []const u8,
-    ) !void {
+    ) void {
         const response: protocol.Response = .{
             .id = id,
             .success = false,
             .@"error" = .{ .code = code, .message = message },
         };
-        try self.sendResponse(fd, response);
+        self.enqueueResponse(connection, response);
     }
 
-    fn sendScreenshotStream(self: *Daemon, fd: posix.socket_t, id: []const u8, screenshot: protocol.Screenshot) !void {
+    fn enqueueResponse(self: *Daemon, connection: *ClientConnection, response: protocol.Response) void {
+        const response_buf = self.buildResponseBuffer(response) catch |err| {
+            log.err("Failed to build response buffer: {}", .{err});
+            const emergency_response = connection.emergencyResponse() orelse {
+                connection.pending_close = true;
+                return;
+            };
+            self.queueResponseBuffer(connection, emergency_response, false);
+            return;
+        };
+
+        self.queueResponseBuffer(connection, response_buf, true);
+    }
+
+    fn queueResponseBuffer(
+        self: *Daemon,
+        connection: *ClientConnection,
+        response_buf: []const u8,
+        owned: bool,
+    ) void {
+        std.debug.assert(connection.response_buf == null);
+        connection.response_buf = response_buf;
+        connection.response_buf_owned = owned;
+        connection.state = .writing;
+        connection.stream.queueWrite(
+            &self.loop,
+            &connection.write_queue,
+            &connection.write_request,
+            .{ .slice = response_buf },
+            ClientConnection,
+            connection,
+            connectionWriteCallback,
+        );
+    }
+
+    fn connectionWriteCallback(
+        connection_opt: ?*ClientConnection,
+        loop: *xev.Loop,
+        _: *xev.Completion,
+        _: xev.Stream,
+        _: xev.WriteBuffer,
+        result: xev.WriteError!usize,
+    ) xev.CallbackAction {
+        const connection = connection_opt orelse return .disarm;
+        _ = result catch |err| {
+            log.warn("Client write error: {}", .{err});
+        };
+
+        connection.pending_close = true;
+        if (!connection.daemon.running.load(.seq_cst)) loop.stop();
+        return .disarm;
+    }
+
+    fn buildResponseBuffer(self: *Daemon, response: protocol.Response) ![]u8 {
+        var list = std.array_list.Managed(u8).init(self.allocator);
+        errdefer list.deinit();
+
+        if (response.result) |result| {
+            if (result == .screenshot and try self.screenshotNeedsStreaming(response)) {
+                try self.appendScreenshotStream(&list, response.id, result.screenshot);
+                return list.toOwnedSlice();
+            }
+        }
+
+        try self.appendResponseLine(&list, response);
+        return list.toOwnedSlice();
+    }
+
+    fn screenshotNeedsStreaming(self: *Daemon, response: protocol.Response) !bool {
+        const response_json = try protocol.serialize(self.allocator, response);
+        defer self.allocator.free(response_json);
+
+        return response_json.len + 1 > max_single_response_line_bytes;
+    }
+
+    fn appendResponseLine(
+        self: *Daemon,
+        list: *std.array_list.Managed(u8),
+        response: protocol.Response,
+    ) !void {
+        const response_json = try protocol.serialize(self.allocator, response);
+        defer self.allocator.free(response_json);
+
+        try list.appendSlice(response_json);
+        try list.append('\n');
+    }
+
+    fn appendScreenshotStream(
+        self: *Daemon,
+        list: *std.array_list.Managed(u8),
+        id: []const u8,
+        screenshot: protocol.Screenshot,
+    ) !void {
         const begin: protocol.Response = .{
             .id = id,
             .success = true,
@@ -244,7 +957,7 @@ pub const Daemon = struct {
                 },
             },
         };
-        try self.sendResponse(fd, begin);
+        try self.appendResponseLine(list, begin);
 
         var index: u32 = 0;
         var offset: usize = 0;
@@ -260,7 +973,7 @@ pub const Daemon = struct {
                     },
                 },
             };
-            try self.sendResponse(fd, chunk);
+            try self.appendResponseLine(list, chunk);
             index += 1;
             offset = next;
         }
@@ -275,7 +988,7 @@ pub const Daemon = struct {
                 },
             },
         };
-        try self.sendResponse(fd, end);
+        try self.appendResponseLine(list, end);
     }
 
     /// Free dynamically allocated response data
@@ -283,33 +996,196 @@ pub const Daemon = struct {
         protocol.freeResponse(self.allocator, response);
     }
 
-    /// Handle a parsed request
-    fn handleRequest(self: *Daemon, json: []const u8) protocol.Response {
-        const parsed = std.json.parseFromSlice(protocol.Request, self.allocator, json, .{
-            .ignore_unknown_fields = true,
-        }) catch {
-            return .{
-                .id = "unknown",
-                .success = false,
-                .@"error" = .{ .code = .invalid_input, .message = "Invalid JSON request" },
+    fn cleanupWaiters(self: *Daemon) void {
+        while (self.waiters.items.len > 0) {
+            const waiter = self.waiters.pop().?;
+            waiter.deinit(self.allocator);
+            self.allocator.destroy(waiter);
+        }
+        self.pending_wait_count.store(0, .seq_cst);
+    }
+
+    fn removeWaiterForConnection(self: *Daemon, connection: *ClientConnection) void {
+        var index: usize = 0;
+        while (index < self.waiters.items.len) {
+            if (self.waiters.items[index].connection == connection) {
+                self.removeWaiter(index);
+                continue;
+            }
+            index += 1;
+        }
+    }
+
+    fn removeWaiter(self: *Daemon, index: usize) void {
+        const waiter = self.waiters.swapRemove(index);
+        std.debug.assert(self.pending_wait_count.load(.seq_cst) > 0);
+        _ = self.pending_wait_count.fetchSub(1, .seq_cst);
+        waiter.deinit(self.allocator);
+        self.allocator.destroy(waiter);
+    }
+
+    fn registerWait(
+        self: *Daemon,
+        connection: *ClientConnection,
+        id: []const u8,
+        params: protocol.WaitParams,
+    ) void {
+        const max_timeout_ms: u64 = 300_000;
+        const timeout_ms = @min(params.timeout_ms orelse 30000, max_timeout_ms);
+        const regex = if (params.regex)
+            mvzr.Regex.compile(params.pattern) orelse {
+                self.enqueueErrorResponse(connection, id, .invalid_input, "Invalid regex pattern");
+                return;
+            }
+        else
+            null;
+
+        if (self.waiters.items.len >= max_waiters) {
+            self.enqueueErrorResponse(connection, id, .internal, "Too many pending waits");
+            return;
+        }
+
+        self.registerWaitInternal(connection, id, params, regex, timeout_ms) catch |err| {
+            switch (err) {
+                error.SessionNotFound => self.enqueueErrorResponse(connection, id, .session_not_found, "Session not found"),
+                else => self.enqueueErrorResponse(connection, id, .internal, "Failed to register wait"),
+            }
+        };
+    }
+
+    fn registerWaitInternal(
+        self: *Daemon,
+        connection: *ClientConnection,
+        id: []const u8,
+        params: protocol.WaitParams,
+        regex: ?mvzr.Regex,
+        timeout_ms: u64,
+    ) !void {
+        var guard = self.sessions.resolve(params.session) catch return error.SessionNotFound;
+        defer guard.deinit();
+
+        const waiter_id = try self.allocator.dupe(u8, id);
+        errdefer self.allocator.free(waiter_id);
+
+        const session_id = guard.session.id.toString();
+        const waiter_session = try self.allocator.dupe(u8, &session_id);
+        errdefer self.allocator.free(waiter_session);
+
+        const waiter_pattern = try self.allocator.dupe(u8, params.pattern);
+        errdefer self.allocator.free(waiter_pattern);
+
+        const waiter = try self.allocator.create(PendingWait);
+        errdefer self.allocator.destroy(waiter);
+
+        waiter.* = .{
+            .connection = connection,
+            .id = waiter_id,
+            .session = waiter_session,
+            .pattern = waiter_pattern,
+            .row = params.row,
+            .regex = regex,
+            .start_time_ms = std.time.milliTimestamp(),
+            .deadline_ms = std.time.milliTimestamp() + @as(i64, @intCast(timeout_ms)),
+        };
+        errdefer waiter.deinit(self.allocator);
+        try self.waiters.append(waiter);
+        _ = self.pending_wait_count.fetchAdd(1, .seq_cst);
+        connection.state = .waiting;
+    }
+
+    fn processPendingWaiters(self: *Daemon) void {
+        var index: usize = 0;
+        while (index < self.waiters.items.len) {
+            if (self.tryResolveWaiter(index)) continue;
+            index += 1;
+        }
+    }
+
+    fn connectionAlive(connection: *ClientConnection) bool {
+        _ = posix.send(connection.fd, "", posix.MSG.NOSIGNAL) catch {
+            return false;
+        };
+        return true;
+    }
+
+    fn tryResolveWaiter(self: *Daemon, index: usize) bool {
+        const waiter = self.waiters.items[index];
+        if (!connectionAlive(waiter.connection)) {
+            if (self.findConnectionIndex(waiter.connection)) |connection_index| {
+                self.closeConnection(connection_index);
+            }
+            return true;
+        }
+        if (std.time.milliTimestamp() >= waiter.deadline_ms) {
+            const elapsed_ms = @as(u64, @intCast(waiter.deadline_ms - waiter.start_time_ms));
+            var response: protocol.Response = .{
+                .id = waiter.id,
+                .success = true,
+                .result = .{ .wait = .{ .found = false, .elapsed_ms = elapsed_ms } },
+            };
+            defer self.freeResponse(&response);
+            self.enqueueResponse(waiter.connection, response);
+            self.removeWaiter(index);
+            return true;
+        }
+
+        var guard = self.sessions.resolve(waiter.session) catch {
+            self.enqueueErrorResponse(waiter.connection, waiter.id, .session_not_found, "Session not found");
+            self.removeWaiter(index);
+            return true;
+        };
+        defer guard.deinit();
+
+        const full_text = blk: {
+            guard.session.terminal_mutex.lock();
+            defer guard.session.terminal_mutex.unlock();
+
+            break :blk guard.session.terminal.plainText() catch {
+                self.enqueueErrorResponse(waiter.connection, waiter.id, .internal, "Failed to get terminal text");
+                self.removeWaiter(index);
+                return true;
             };
         };
-        defer parsed.deinit();
+        defer self.allocator.free(full_text);
 
-        const request = parsed.value;
+        const text = if (waiter.row) |row| extractRow(full_text, row) else full_text;
+        const params: protocol.WaitParams = .{ .pattern = waiter.pattern };
+        const match_result = self.matchWait(params, text, if (waiter.regex) |*regex| regex else null) catch {
+            self.enqueueErrorResponse(waiter.connection, waiter.id, .internal, "Failed to match pattern");
+            self.removeWaiter(index);
+            return true;
+        };
+        if (!match_result.found) return false;
 
-        return switch (request.command) {
-            .spawn => |params| self.handleSpawn(request.id, params),
-            .send => |params| self.handleSend(request.id, params),
-            .screenshot => |params| self.handleScreenshot(request.id, params),
-            .resize => |params| self.handleResize(request.id, params),
-            .wait => |params| self.handleWait(request.id, params),
-            .scroll => |params| self.handleScroll(request.id, params),
-            .kill => |params| self.handleClose(request.id, params),
-            .info => |params| self.handleInfo(request.id, params),
-            .signal => |params| self.handleSignal(request.id, params),
-            .list => self.handleList(request.id),
-            .shutdown => self.handleShutdown(request.id),
+        const elapsed_ms = @as(u64, @intCast(std.time.milliTimestamp() - waiter.start_time_ms));
+        var response: protocol.Response = .{
+            .id = waiter.id,
+            .success = true,
+            .result = .{ .wait = .{
+                .found = true,
+                .matched_text = match_result.text,
+                .elapsed_ms = elapsed_ms,
+            } },
+        };
+        defer self.freeResponse(&response);
+        self.enqueueResponse(waiter.connection, response);
+        self.removeWaiter(index);
+        return true;
+    }
+
+    fn dispatchCommand(self: *Daemon, id: []const u8, command: protocol.Command) protocol.Response {
+        return switch (command) {
+            .spawn => |params| self.handleSpawn(id, params),
+            .send => |params| self.handleSend(id, params),
+            .screenshot => |params| self.handleScreenshot(id, params),
+            .resize => |params| self.handleResize(id, params),
+            .wait => unreachable, // handled asynchronously in handleRequestLine
+            .scroll => |params| self.handleScroll(id, params),
+            .kill => |params| self.handleClose(id, params),
+            .info => |params| self.handleInfo(id, params),
+            .signal => |params| self.handleSignal(id, params),
+            .list => self.handleList(id),
+            .shutdown => self.handleShutdown(id),
         };
     }
 
@@ -326,7 +1202,7 @@ pub const Daemon = struct {
             return errorResponse(id, .invalid_input, "cols and rows must be non-zero");
         }
 
-        const session_id = self.sessions.create(
+        const created = self.sessions.create(
             command_list.items,
             params.name,
             cols,
@@ -343,8 +1219,18 @@ pub const Daemon = struct {
             };
             return errorResponse(id, .spawn_failed, msg);
         };
+        self.startPtyWatcher(created.session) catch {
+            _ = self.sessions.detachIfPresent(created.session);
+            created.session.deinit();
+            self.allocator.destroy(created.session);
+            return errorResponse(id, .spawn_failed, "Failed to start PTY watcher");
+        };
 
-        return self.buildSpawnResponse(id, session_id, params, cols, rows);
+        const response = self.buildSpawnResponse(id, created.id, params, cols, rows);
+        if (!response.success) {
+            self.requestSessionClose(created.session);
+        }
+        return response;
     }
 
     /// Build the command list for spawning (shell + args).
@@ -378,9 +1264,27 @@ pub const Daemon = struct {
         const id_copy = self.allocator.dupe(u8, &id_str) catch {
             return errorResponse(id, .internal, "Memory allocation failed");
         };
-        const name_copy = if (params.name) |n| (self.allocator.dupe(u8, n) catch null) else null;
-        const shell_copy = if (params.shell) |s| (self.allocator.dupe(u8, s) catch null) else null;
+        var name_copy: ?[]u8 = null;
+        var shell_copy: ?[]u8 = null;
+        var success = false;
+        defer if (!success) {
+            self.allocator.free(id_copy);
+            if (name_copy) |name| self.allocator.free(name);
+            if (shell_copy) |shell| self.allocator.free(shell);
+        };
 
+        if (params.name) |name| {
+            name_copy = self.allocator.dupe(u8, name) catch {
+                return errorResponse(id, .internal, "Memory allocation failed");
+            };
+        }
+        if (params.shell) |shell| {
+            shell_copy = self.allocator.dupe(u8, shell) catch {
+                return errorResponse(id, .internal, "Memory allocation failed");
+            };
+        }
+
+        success = true;
         return .{
             .id = id,
             .success = true,
@@ -401,55 +1305,20 @@ pub const Daemon = struct {
         };
         defer guard.deinit();
 
-        if (params.text) |text| {
-            const encoded = input.encodeText(self.allocator, text) catch {
-                return errorResponse(id, .internal, "Failed to encode text");
+        const send_payload = self.buildSendPayload(guard.session, params) catch |err| {
+            return switch (err) {
+                error.InvalidKeyEvent => errorResponse(id, .invalid_input, "Invalid key event"),
+                error.MissingKeyEventData => errorResponse(id, .invalid_input, "Key event must include key or code"),
+                error.MouseEncodeFailed => errorResponse(id, .internal, "Failed to encode mouse event"),
+                else => errorResponse(id, .internal, "Failed to encode input"),
             };
-            defer encoded.deinit(self.allocator);
+        };
+        defer self.allocator.free(send_payload);
 
-            guard.session.pty.write(encoded.text) catch {
+        if (send_payload.len != 0) {
+            guard.session.pty.write(send_payload) catch {
                 return errorResponse(id, .internal, "Failed to write to PTY");
             };
-        }
-
-        if (params.keys) |keys| {
-            guard.session.terminal_mutex.lock();
-            var opts = input.KeyEncodeOptions.fromTerminal(&guard.session.terminal.inner);
-            guard.session.terminal_mutex.unlock();
-            // bootty is headless — there's no physical Option key, so when
-            // a client sends Alt+<key> it means Alt, not macOS Option.
-            opts.macos_option_as_alt = .true;
-            var buf: [32]u8 = undefined;
-
-            for (keys) |key_event| {
-                const key_text = key_event.key orelse "";
-                if (key_text.len == 0 and key_event.code == null) {
-                    return errorResponse(id, .invalid_input, "Key event must include key or code");
-                }
-
-                const event: input.KeyEventInput = .{
-                    .key = key_text,
-                    .code = key_event.code,
-                    .mods = .{
-                        .shift = key_event.shiftKey,
-                        .ctrl = key_event.ctrlKey,
-                        .alt = key_event.altKey,
-                        .super = key_event.metaKey,
-                    },
-                };
-
-                if (input.encodeKeyEvent(event, opts, &buf)) |seq| {
-                    guard.session.pty.write(seq) catch {
-                        return errorResponse(id, .internal, "Failed to write to PTY");
-                    };
-                } else {
-                    return errorResponse(id, .invalid_input, "Invalid key event");
-                }
-            }
-        }
-
-        if (params.mouse) |mouse| {
-            return sendMouseEvent(id, guard.session, mouse);
         }
 
         return .{
@@ -459,7 +1328,71 @@ pub const Daemon = struct {
         };
     }
 
-    fn sendMouseEvent(id: []const u8, session: *Session, mouse: protocol.MouseEvent) protocol.Response {
+    fn buildSendPayload(self: *Daemon, session: *Session, params: protocol.SendParams) ![]u8 {
+        var payload = std.array_list.Managed(u8).init(self.allocator);
+        errdefer payload.deinit();
+
+        if (params.text) |text| {
+            try appendSendText(self.allocator, &payload, text);
+        }
+        if (params.keys) |keys| {
+            try appendSendKeys(session, &payload, keys);
+        }
+        if (params.mouse) |mouse| {
+            try appendSendMouse(&payload, mouse);
+        }
+
+        return payload.toOwnedSlice();
+    }
+
+    fn appendSendText(
+        allocator: Allocator,
+        payload: *std.array_list.Managed(u8),
+        text: []const u8,
+    ) !void {
+        const encoded = try input.encodeText(allocator, text);
+        defer encoded.deinit(allocator);
+        try payload.appendSlice(encoded.text);
+    }
+
+    fn appendSendKeys(
+        session: *Session,
+        payload: *std.array_list.Managed(u8),
+        keys: []const protocol.KeyEventParams,
+    ) !void {
+        session.terminal_mutex.lock();
+        defer session.terminal_mutex.unlock();
+
+        var opts = input.KeyEncodeOptions.fromTerminal(&session.terminal.inner);
+        // bootty is headless — there's no physical Option key, so when a
+        // client sends Alt+<key> it means Alt, not macOS Option.
+        opts.macos_option_as_alt = .true;
+
+        var buf: [32]u8 = undefined;
+        for (keys) |key_event| {
+            const key_text = key_event.key orelse "";
+            if (key_text.len == 0 and key_event.code == null) {
+                return error.MissingKeyEventData;
+            }
+
+            const event: input.KeyEventInput = .{
+                .key = key_text,
+                .code = key_event.code,
+                .mods = .{
+                    .shift = key_event.shiftKey,
+                    .ctrl = key_event.ctrlKey,
+                    .alt = key_event.altKey,
+                    .super = key_event.metaKey,
+                },
+            };
+            const seq = input.encodeKeyEvent(event, opts, &buf) orelse {
+                return error.InvalidKeyEvent;
+            };
+            try payload.appendSlice(seq);
+        }
+    }
+
+    fn appendSendMouse(payload: *std.array_list.Managed(u8), mouse: protocol.MouseEvent) !void {
         var buf: [32]u8 = undefined;
         const button: input.MouseButton = switch (mouse.button) {
             .left => .left,
@@ -468,47 +1401,35 @@ pub const Daemon = struct {
             .scroll_up => .scroll_up,
             .scroll_down => .scroll_down,
         };
-
         const mods: input.Modifiers = if (mouse.modifiers) |m|
             .{ .shift = m.shift, .ctrl = m.ctrl, .alt = m.alt }
         else
             .{};
 
-        if (input.encodeMouse(button, mouse.row, mouse.col, true, mods, .sgr, &buf)) |seq| {
-            session.pty.write(seq) catch {
-                return errorResponse(id, .internal, "Failed to write to PTY");
-            };
-        }
+        const press_seq = input.encodeMouse(button, mouse.row, mouse.col, true, mods, .sgr, &buf) orelse {
+            return error.MouseEncodeFailed;
+        };
+        try payload.appendSlice(press_seq);
 
-        // Scroll events are press-only, all others need a release.
         const is_scroll = mouse.button == .scroll_up or mouse.button == .scroll_down;
         if (!is_scroll) {
             const rel_row = mouse.end_row orelse mouse.row;
             const rel_col = mouse.end_col orelse mouse.col;
-            if (input.encodeMouse(button, rel_row, rel_col, false, mods, .sgr, &buf)) |seq| {
-                session.pty.write(seq) catch {
-                    return errorResponse(id, .internal, "Failed to write to PTY");
-                };
-            }
+            const release_seq = input.encodeMouse(button, rel_row, rel_col, false, mods, .sgr, &buf) orelse {
+                return error.MouseEncodeFailed;
+            };
+            try payload.appendSlice(release_seq);
         }
-
-        return .{
-            .id = id,
-            .success = true,
-            .result = .{ .ok = "Input sent" },
-        };
     }
 
     fn handleScreenshot(self: *Daemon, id: []const u8, params: protocol.ScreenshotParams) protocol.Response {
-        // Brief sleep to let the background readThread process in-flight PTY data
-        std.Thread.sleep(50 * std.time.ns_per_ms);
-
+        // Capture the terminal state that bootty has already processed.
+        // This path does not wait for newly written PTY output to arrive.
         var guard = self.sessions.resolve(params.session) catch {
             return errorResponse(id, .session_not_found, "Session not found");
         };
         defer guard.deinit();
 
-        // Lock terminal mutex to prevent race with read thread
         guard.session.terminal_mutex.lock();
         defer guard.session.terminal_mutex.unlock();
 
@@ -533,22 +1454,16 @@ pub const Daemon = struct {
         };
         defer guard.deinit();
 
-        const packed_size: u32 = (@as(u32, params.cols) << 16) | @as(u32, params.rows);
-        guard.session.pending_resize.store(packed_size, .seq_cst);
-        std.Thread.sleep(resize_coalesce_ms * std.time.ns_per_ms);
-
-        const latest = guard.session.pending_resize.load(.seq_cst);
-        const cols: u16 = @intCast(latest >> 16);
-        const rows: u16 = @intCast(latest & 0xffff);
-
+        const cols = params.cols;
+        const rows = params.rows;
         if (cols == 0 or rows == 0) {
             return errorResponse(id, .invalid_input, "Invalid resize dimensions");
         }
 
-        // Resize terminal emulator first (prepare the canvas), then PTY
-        // (trigger SIGWINCH so the child redraws into the correctly-sized emulator)
+        // Apply resizes immediately in request order. Rapid bursts converge on
+        // the last resize the daemon processes without adding fixed sleeps.
         std.log.info("handleResize: cols={} rows={}", .{ cols, rows });
-        const resize_result = resizeTerminal(guard.session, cols, rows);
+        const resize_result = applyResize(guard.session, cols, rows);
         const in_band_size = resize_result.in_band_size orelse {
             return if (resize_result.already_sized)
                 .{ .id = id, .success = true, .result = .{ .ok = "Resized" } }
@@ -556,96 +1471,20 @@ pub const Daemon = struct {
                 errorResponse(id, .internal, "Failed to resize terminal");
         };
 
-        guard.session.pty.resize(rows, cols) catch {
-            return errorResponse(id, .internal, "Failed to resize PTY");
-        };
-        std.log.info("handleResize: PTY resized, readThread running={}", .{guard.session.running.load(.seq_cst)});
-
         if (in_band_size) {
             var buf: [64]u8 = undefined;
-            const report = std.fmt.bufPrint(&buf, "\x1b[48;{};{};0;0t", .{ rows, cols }) catch null;
-            if (report) |msg| {
-                guard.session.pty.write(msg) catch |err| {
-                    log.warn("Failed to send in-band size report: {}", .{err});
-                };
-            }
+            const report = std.fmt.bufPrint(&buf, "\x1b[48;{};{};0;0t", .{ rows, cols }) catch {
+                return errorResponse(id, .internal, "Failed to build in-band size report");
+            };
+            guard.session.pty.write(report) catch {
+                return errorResponse(id, .internal, "Failed to send in-band size report");
+            };
         }
 
         return .{
             .id = id,
             .success = true,
             .result = .{ .ok = "Resized" },
-        };
-    }
-
-    fn handleWait(self: *Daemon, id: []const u8, params: protocol.WaitParams) protocol.Response {
-        const max_timeout_ms: u64 = 300_000; // 5 minutes
-        const timeout_ms = @min(params.timeout_ms orelse 30000, max_timeout_ms);
-        const start_time = std.time.milliTimestamp();
-        const deadline = start_time + @as(i64, @intCast(timeout_ms));
-        var regex: ?mvzr.Regex = null;
-
-        if (params.regex) {
-            regex = mvzr.Regex.compile(params.pattern) orelse {
-                return errorResponse(id, .invalid_input, "Invalid regex pattern");
-            };
-        }
-
-        while (std.time.milliTimestamp() < deadline) {
-            // Scoped block to release guard before sleeping
-            {
-                var guard = self.sessions.resolve(params.session) catch {
-                    return errorResponse(id, .session_not_found, "Session not found");
-                };
-                defer guard.deinit();
-
-                // Lock terminal mutex to prevent race with read thread
-                guard.session.terminal_mutex.lock();
-                defer guard.session.terminal_mutex.unlock();
-
-                const full_text = guard.session.terminal.plainText() catch {
-                    return errorResponse(id, .internal, "Failed to get terminal text");
-                };
-                defer self.allocator.free(full_text);
-
-                const text = if (params.row) |row|
-                    extractRow(full_text, row)
-                else
-                    full_text;
-
-                const match_result = self.matchWait(params, text, if (regex) |*r| r else null) catch {
-                    return errorResponse(id, .internal, "Failed to match pattern");
-                };
-
-                if (match_result.found) {
-                    const elapsed = @as(u64, @intCast(std.time.milliTimestamp() - start_time));
-                    return .{
-                        .id = id,
-                        .success = true,
-                        .result = .{
-                            .wait = .{
-                                .found = true,
-                                .matched_text = match_result.text,
-                                .elapsed_ms = elapsed,
-                            },
-                        },
-                    };
-                }
-            } // Guard released here, before sleep
-
-            std.Thread.sleep(100 * std.time.ns_per_ms);
-        }
-
-        const elapsed = @as(u64, @intCast(std.time.milliTimestamp() - start_time));
-        return .{
-            .id = id,
-            .success = true,
-            .result = .{
-                .wait = .{
-                    .found = false,
-                    .elapsed_ms = elapsed,
-                },
-            },
         };
     }
 
@@ -670,7 +1509,6 @@ pub const Daemon = struct {
     }
 
     fn handleScroll(self: *Daemon, id: []const u8, params: protocol.ScrollParams) protocol.Response {
-        // Limit scroll amount to prevent excessive requests
         const max_amount: u32 = 1000;
         if (params.amount > max_amount) {
             return errorResponse(id, .invalid_input, "Scroll amount exceeds maximum (1000)");
@@ -681,7 +1519,6 @@ pub const Daemon = struct {
         };
         defer guard.deinit();
 
-        // Get terminal size and scroll at center
         guard.session.terminal_mutex.lock();
         const cols = guard.session.terminal.cols;
         const rows = guard.session.terminal.rows;
@@ -694,15 +1531,15 @@ pub const Daemon = struct {
             .down => .scroll_down,
         };
 
-        // Send scroll events
         var buf: [32]u8 = undefined;
         var i: u32 = 0;
         while (i < params.amount) : (i += 1) {
-            if (input.encodeMouse(button, center_row, center_col, true, .{}, .sgr, &buf)) |seq| {
-                guard.session.pty.write(seq) catch {
-                    return errorResponse(id, .internal, "Failed to write to PTY");
-                };
-            }
+            const seq = input.encodeMouse(button, center_row, center_col, true, .{}, .sgr, &buf) orelse {
+                return errorResponse(id, .internal, "Failed to encode scroll event");
+            };
+            guard.session.pty.write(seq) catch {
+                return errorResponse(id, .internal, "Failed to write to PTY");
+            };
         }
 
         return .{
@@ -713,10 +1550,12 @@ pub const Daemon = struct {
     }
 
     fn handleClose(self: *Daemon, id: []const u8, params: protocol.CloseParams) protocol.Response {
-        self.sessions.close(params.session) catch {
+        var guard = self.sessions.resolve(params.session) catch {
             return errorResponse(id, .session_not_found, "Session not found");
         };
+        defer guard.deinit();
 
+        self.requestSessionClose(guard.session);
         return .{
             .id = id,
             .success = true,
@@ -734,12 +1573,11 @@ pub const Daemon = struct {
         };
         defer guard.deinit();
 
-        const pid = guard.session.pty.child_pid orelse {
-            return errorResponse(id, .invalid_input, "Process not running");
-        };
-
-        posix.kill(pid, sig) catch {
-            return errorResponse(id, .internal, "Failed to send signal");
+        guard.session.pty.signal(sig) catch |err| {
+            return switch (err) {
+                error.ProcessNotFound => errorResponse(id, .invalid_input, "Process not running"),
+                else => errorResponse(id, .internal, "Failed to send signal"),
+            };
         };
 
         return .{
@@ -774,7 +1612,10 @@ pub const Daemon = struct {
     }
 
     fn handleShutdown(self: *Daemon, id: []const u8) protocol.Response {
-        self.running.store(false, .seq_cst);
+        self.shutdown_requested = true;
+        self.requestShutdownOfSessions();
+        self.closeListener();
+        self.cleanupRuntimeFiles();
         return .{
             .id = id,
             .success = true,
@@ -782,16 +1623,25 @@ pub const Daemon = struct {
         };
     }
 
-    /// Stop the daemon
+    /// Stop the daemon.
+    /// External callers must only use this after the loop thread has exited.
+    /// Live shutdown is driven from inside the loop via handleShutdown().
     pub fn stop(self: *Daemon) void {
-        self.running.store(false, .seq_cst);
+        std.debug.assert(!self.loop_thread_active.load(.seq_cst));
+        _ = self.running.swap(false, .seq_cst);
+        self.closeListener();
+        self.cleanupRuntimeFiles();
+    }
 
+    fn closeListener(self: *Daemon) void {
         if (self.server_fd) |fd| {
             posix.close(fd);
             self.server_fd = null;
+            self.listener = null;
         }
+    }
 
-        // Clean up files
+    fn cleanupRuntimeFiles(self: *Daemon) void {
         std.fs.cwd().deleteFile(self.socket_path) catch |err| {
             if (err != error.FileNotFound)
                 log.warn("Failed to remove socket: {}", .{err});
@@ -812,28 +1662,44 @@ pub const Daemon = struct {
     }
 };
 
-/// Resize terminal under lock. Returns whether in-band size reports are enabled.
+/// Resize terminal and PTY as one session transition.
 /// On error: in_band_size is null and already_sized indicates no-op vs failure.
 const ResizeResult = struct {
     in_band_size: ?bool,
     already_sized: bool,
 };
 
-fn resizeTerminal(s: *Session, cols: u16, rows: u16) ResizeResult {
+fn applyResize(s: *Session, cols: u16, rows: u16) ResizeResult {
     s.terminal_mutex.lock();
     defer s.terminal_mutex.unlock();
 
-    if (cols == s.terminal.cols and rows == s.terminal.rows) {
+    const terminal_sized = cols == s.terminal.cols and rows == s.terminal.rows;
+    const pty_sized = cols == s.pty.cols and rows == s.pty.rows;
+    if (terminal_sized and pty_sized) {
         return .{ .in_band_size = null, .already_sized = true };
     }
 
-    s.terminal.resize(cols, rows) catch {
+    const old_cols = s.terminal.cols;
+    const old_rows = s.terminal.rows;
+    if (!terminal_sized) {
+        s.terminal.resize(cols, rows) catch {
+            return .{ .in_band_size = null, .already_sized = false };
+        };
+    }
+
+    const in_band_size = s.terminal.inner.modes.get(.in_band_size_reports);
+    s.pty.resize(rows, cols) catch {
+        if (!terminal_sized) {
+            s.terminal.resize(old_cols, old_rows) catch |err| {
+                log.err("Failed to roll back terminal size after PTY resize error: {}", .{err});
+            };
+        }
         return .{ .in_band_size = null, .already_sized = false };
     };
 
     std.log.info("handleResize: terminal resized to {}x{}", .{ s.terminal.cols, s.terminal.rows });
     return .{
-        .in_band_size = s.terminal.inner.modes.get(.in_band_size_reports),
+        .in_band_size = in_band_size,
         .already_sized = false,
     };
 }
@@ -869,12 +1735,10 @@ const signal_map = .{
 
 /// Parse a signal name (e.g. "TERM", "SIGTERM") or number (e.g. "15") into a signal value.
 fn parseSignal(name: []const u8) ?u6 {
-    // Try numeric first
     if (std.fmt.parseInt(u6, name, 10)) |sig| {
         return sig;
     } else |_| {}
 
-    // Strip optional "SIG" prefix and match against comptime map
     const bare = if (std.mem.startsWith(u8, name, "SIG")) name[3..] else name;
 
     inline for (signal_map) |entry| {
@@ -894,17 +1758,14 @@ fn errorResponse(id: []const u8, code: protocol.ErrorCode, message: []const u8) 
 
 /// Get the socket path for the daemon
 pub fn getSocketPath(allocator: Allocator) ![]const u8 {
-    // Check environment variable first
     if (std.posix.getenv("BOOTTY_SOCKET")) |path| {
         return try allocator.dupe(u8, path);
     }
 
-    // Use XDG_RUNTIME_DIR if available
     if (std.posix.getenv("XDG_RUNTIME_DIR")) |runtime_dir| {
         return try std.fmt.allocPrint(allocator, "{s}/bootty.sock", .{runtime_dir});
     }
 
-    // Fall back to /tmp
     return allocator.dupe(u8, "/tmp/bootty.sock");
 }
 
@@ -930,32 +1791,90 @@ pub fn getLogPath(allocator: Allocator) ![]const u8 {
 test "parseSignal handles numeric, named, prefixed, case-insensitive, and unknown" {
     const expect = std.testing.expectEqual;
 
-    // Numeric
     try expect(@as(?u6, 15), parseSignal("15"));
     try expect(@as(?u6, 9), parseSignal("9"));
 
-    // Named
     try expect(@as(?u6, posix.SIG.TERM), parseSignal("TERM"));
     try expect(@as(?u6, posix.SIG.KILL), parseSignal("KILL"));
     try expect(@as(?u6, posix.SIG.HUP), parseSignal("HUP"));
 
-    // SIG prefix
     try expect(@as(?u6, posix.SIG.TERM), parseSignal("SIGTERM"));
     try expect(@as(?u6, posix.SIG.KILL), parseSignal("SIGKILL"));
 
-    // Case insensitive
     try expect(@as(?u6, posix.SIG.TERM), parseSignal("term"));
     try expect(@as(?u6, posix.SIG.HUP), parseSignal("SIGhup"));
 
-    // Unknown / invalid
     try expect(@as(?u6, null), parseSignal("BOGUS"));
     try expect(@as(?u6, null), parseSignal(""));
     try expect(@as(?u6, null), parseSignal("SIG"));
-    // u6 max is 63, "99" overflows
     try expect(@as(?u6, null), parseSignal("99"));
 }
 
-/// Check if daemon is running
+test "emergency response encodes internal error" {
+    var connection: Daemon.ClientConnection = .{
+        .daemon = undefined,
+        .fd = -1,
+        .stream = undefined,
+    };
+
+    const line = connection.emergencyResponse() orelse return error.TestUnexpectedResult;
+    const json = std.mem.trimRight(u8, line, "\n");
+    var parsed = try protocol.parseResponse(std.testing.allocator, json);
+    defer parsed.deinit();
+
+    try std.testing.expect(!parsed.value.success);
+    try std.testing.expect(parsed.value.@"error" != null);
+    try std.testing.expectEqual(protocol.ErrorCode.internal, parsed.value.@"error".?.code);
+    try std.testing.expectEqualStrings("Failed to build response buffer", parsed.value.@"error".?.message);
+}
+
+test "stuck PTY watcher stops blocking shutdown after abandon grace" {
+    const allocator = std.testing.allocator;
+
+    var daemon_inst = try Daemon.init(allocator);
+    defer daemon_inst.deinit();
+
+    const session = try allocator.create(Session);
+    errdefer allocator.destroy(session);
+    session.* = .{
+        .id = session_mod.SessionId.generate(),
+        .name = null,
+        .command = "",
+        .created_at = 0,
+        .terminal = undefined,
+        .pty = .{
+            .master_fd = -1,
+            .slave_fd = -1,
+            .rows = 24,
+            .cols = 80,
+            .slave_name = [_]u8{0} ** 128,
+            .slave_name_len = 0,
+        },
+        .allocator = allocator,
+    };
+
+    const watcher = try allocator.create(Daemon.PtyWatcher);
+    errdefer allocator.destroy(watcher);
+    watcher.* = .{
+        .daemon = &daemon_inst,
+        .session = session,
+        .stream = undefined,
+        .closing = true,
+        .force_kill_sent = true,
+        .close_deadline_ms = std.time.milliTimestamp() - 1,
+    };
+    try daemon_inst.pty_watchers.append(watcher);
+
+    daemon_inst.progressClosingPtyWatchers();
+
+    try std.testing.expect(watcher.abandon_on_destroy);
+    try std.testing.expect(!daemon_inst.hasBlockingPtyWatchers());
+
+    _ = daemon_inst.pty_watchers.swapRemove(0);
+    allocator.destroy(watcher);
+    allocator.destroy(session);
+}
+
 pub fn isDaemonRunning(allocator: Allocator) bool {
     const pid_path = getPidPath(allocator) catch return false;
     defer allocator.free(pid_path);
@@ -968,7 +1887,6 @@ pub fn isDaemonRunning(allocator: Allocator) bool {
 
     const pid = std.fmt.parseInt(posix.pid_t, buf[0..len], 10) catch return false;
 
-    // Check if process exists
     const result = posix.kill(pid, 0);
     return result != error.ProcessNotFound;
 }

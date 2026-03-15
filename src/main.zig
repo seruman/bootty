@@ -38,7 +38,6 @@ pub fn main() !void {
         return;
     }
 
-    // Parse global flags before subcommand
     var json_output = false;
     var cmd_start: usize = 1;
     while (cmd_start < args.len) : (cmd_start += 1) {
@@ -123,10 +122,8 @@ fn runClient(
         try printResponse(parsed.value);
     }
 
-    // Non-zero exit for daemon-level failures
     if (!parsed.value.success) return error.CommandFailed;
 
-    // Non-zero exit when wait times out (found=false)
     if (parsed.value.result) |result| {
         if (result == .wait and !result.wait.found) return error.PatternNotFound;
     }
@@ -138,7 +135,6 @@ fn dispatchCommand(
     command: []const u8,
     args: []const []const u8,
 ) !ParsedResponse {
-    // Check for per-subcommand --help before dispatching
     if (hasHelpFlag(args)) {
         try printSubcommandHelp(command);
         return error.HelpRequested;
@@ -220,7 +216,6 @@ fn handleSpawn(allocator: Allocator, client: *Client, args: []const []const u8) 
             if (i >= args.len) return error.MissingArgument;
             record_path = args[i];
         } else if (!std.mem.startsWith(u8, arg, "-")) {
-            // First non-flag is shell, rest are args
             shell = arg;
             if (i + 1 < args.len) {
                 cmd_args = try allocator.dupe([]const u8, args[i + 1 ..]);
@@ -269,7 +264,6 @@ fn handleType(allocator: Allocator, client: *Client, args: []const []const u8) !
     };
     defer if (text) |t| allocator.free(t);
 
-    // Resolve the actual text to send
     const raw = text orelse args[text_start.?];
 
     if (paste) {
@@ -685,7 +679,6 @@ fn handleScroll(client: *Client, args: []const []const u8) !ParsedResponse {
         } else if (std.mem.eql(u8, arg, "down")) {
             direction = .down;
         } else if (!std.mem.startsWith(u8, arg, "-")) {
-            // Try to parse as amount
             amount = std.fmt.parseInt(u32, arg, 10) catch {
                 std.debug.print("Error: Invalid scroll amount '{s}'\n", .{arg});
                 return error.InvalidArgument;
@@ -743,7 +736,7 @@ fn printResponse(response: protocol.Response) !void {
 
     if (!response.success) {
         if (response.@"error") |err| {
-            try stdout.print("Error: {s}\n", .{err.message});
+            try stdout.print("Error [{s}]: {s}\n", .{ @tagName(err.code), err.message });
         }
         try stdout.flush();
         return;
@@ -777,6 +770,9 @@ fn printSessionDetail(stdout: anytype, d: protocol.SessionDetail) !void {
     try stdout.print("  Size:    {d}x{d}\n", .{ d.cols, d.rows });
     try stdout.print("  Cursor:  ({d},{d})\n", .{ d.cursor.row, d.cursor.col });
     try stdout.print("  Alive:   {}\n", .{d.alive});
+    if (d.recording) {
+        try stdout.print("  Record:  {s}\n", .{if (d.recording_failed) "failed" else "active"});
+    }
     if (d.pid) |pid| {
         try stdout.print("  PID:     {d}\n", .{pid});
     }
@@ -792,13 +788,20 @@ fn printSessionList(stdout: anytype, sessions: []const protocol.SessionInfo) !vo
     }
     try stdout.print("Active sessions:\n", .{});
     for (sessions) |s| {
+        const record_suffix = if (!s.recording)
+            ""
+        else if (s.recording_failed)
+            ", record=failed"
+        else
+            ", record=active";
+
         if (s.name) |name| {
-            try stdout.print("  {s} ({s}): {s} [{d}x{d}]\n", .{
-                name, s.id, s.command, s.cols, s.rows,
+            try stdout.print("  {s} ({s}): {s} [{d}x{d}{s}]\n", .{
+                name, s.id, s.command, s.cols, s.rows, record_suffix,
             });
         } else {
-            try stdout.print("  {s}: {s} [{d}x{d}]\n", .{
-                s.id, s.command, s.cols, s.rows,
+            try stdout.print("  {s}: {s} [{d}x{d}{s}]\n", .{
+                s.id, s.command, s.cols, s.rows, record_suffix,
             });
         }
     }
@@ -1141,4 +1144,5 @@ test {
     _ = @import("session.zig");
     _ = @import("terminal.zig");
     _ = @import("vt_handler.zig");
+    _ = @import("xev_api.zig");
 }
